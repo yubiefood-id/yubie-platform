@@ -29,7 +29,7 @@
     "queueRestartStandalone": "PASS_REAL_PG_BOSS_SIMULATED_PROVIDER",
     "isolatedBackupRestore": "PASS_LOCAL_SYNTHETIC_ONLY",
     "providerContract": "SIMULATED_NOT_LIVE",
-    "localTrivy": "BLOCKED_DOCKER_DNS_USE_UNCHANGED_CI_SECURITY_GATE"
+    "localTrivy": "INITIAL_SCAN_TWO_NESTED_IMAGE_SIZE_FINDINGS_FIX_IN_PROGRESS"
   },
   "ci": {
     "requiredGates": ["quality", "persistence", "security", "browser", "containers"],
@@ -38,7 +38,7 @@
     "mediaCandidateRun": { "id": 39814882738, "status": "QUEUED_NOT_ACCEPTED" },
     "navigationCandidateRun": { "id": 39814889919, "status": "QUEUED_NOT_ACCEPTED" },
     "reliabilityCandidateRun": { "id": 39815166596, "status": "QUEUED_NOT_ACCEPTED" },
-    "documentationCandidateRun": null,
+    "documentationCandidateRun": { "id": 39815617232, "status": "QUEUED_NOT_ACCEPTED" },
     "verifiedCandidateArtifactDigest": null,
     "signedReleaseArtifact": null
   },
@@ -66,7 +66,8 @@
     "A": "https://github.com/yubiefood-id/yubie-platform/pull/24",
     "B": "https://github.com/yubiefood-id/yubie-platform/pull/25",
     "C": "https://github.com/yubiefood-id/yubie-platform/pull/26",
-    "D": "https://github.com/yubiefood-id/yubie-platform/pull/27"
+    "D": "https://github.com/yubiefood-id/yubie-platform/pull/27",
+    "E": "https://github.com/yubiefood-id/yubie-platform/pull/28"
   },
   "operatorBlockers": [
     "Four exact-product final photos and Product/Brand sign-off",
