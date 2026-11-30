@@ -36,7 +36,8 @@ export async function processGrowthEmail(store: OperationsOutbox, deps: GrowthEm
   for (const event of events) {
     try {
       const lead = await deps.growth.getB2bLeadById(event.aggregateId);
-      if (!lead.ok || !lead.value) {
+      if (!lead.ok) throw new Error("GROWTH_EMAIL_LEAD_LOOKUP_FAILED");
+      if (!lead.value) {
         // A claimed event whose lead cannot be rehydrated is undeliverable by
         // any retry — release it instead of burning the attempt budget.
         await store.complete(event);
