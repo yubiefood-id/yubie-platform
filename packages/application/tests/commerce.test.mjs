@@ -110,7 +110,7 @@ test("DEFINITIVE provider rejection cancels the draft, releases stock, and repla
   const input = { ...BASE_INPUT, inventoryMode: "lots", idempotencyKey: "pf-1" };
   const result = await createFirstPartyCheckout(input, deps);
   assert.equal(result.ok, false);
-  assert.equal(result.error.code, "validation");
+  assert.equal(result.error.code, "payment_create_refused");
 
   const order = [...deps.orders.items.values()][0];
   assert.equal(order.status, "cancelled");
@@ -127,7 +127,7 @@ test("DEFINITIVE provider rejection cancels the draft, releases stock, and repla
   const before = deps.provider.created.length;
   const replay = await createFirstPartyCheckout(input, deps);
   assert.equal(replay.ok, false);
-  assert.equal(replay.error.code, "validation");
+  assert.equal(replay.error.code, "payment_create_refused");
   assert.equal(deps.provider.created.length, before);
 });
 
