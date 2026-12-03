@@ -107,13 +107,16 @@ test("Postgres invariants A, B, C, and E", { skip: !databaseUrl }, async () => {
 
     // A — one principal and one cart, two submits: one intent.
     const principal = guest(1);
-    const first = await createFirstPartyCheckout({ ...CART, idempotencyPrincipal: principal, idempotencyKey: "a-1" }, deps);
-    const second = await createFirstPartyCheckout({ ...CART, idempotencyPrincipal: principal, idempotencyKey: "a-2" }, deps);
+    const delivery = { phone: "080000000000", address: "Jl. Fixture No. 1", city: "Kota Bandung", pin: { latitude: -6.81, longitude: 107.61 } };
+    const first = await createFirstPartyCheckout({ ...CART, delivery, idempotencyPrincipal: principal, idempotencyKey: "a-1" }, deps);
+    const second = await createFirstPartyCheckout({ ...CART, delivery, idempotencyPrincipal: principal, idempotencyKey: "a-2" }, deps);
     assert.equal(first.ok, true);
     assert.equal(second.ok, true);
     assert.equal(second.value.checkoutToken, first.value.checkoutToken);
     const intents = await database.client`SELECT count(*)::int AS n FROM order_payments WHERE principal_key = ${principal}`;
     assert.equal(intents[0].n, 1, "A: one unresolved intent");
+    const [snapshot] = await database.client`SELECT delivery_jsonb FROM orders WHERE checkout_ref = ${first.value.checkoutRef}`;
+    assert.deepEqual(snapshot.delivery_jsonb, delivery, "confirmed point is distinct from the delivery text in the existing JSON snapshot");
 
     // B — leaked codes grant no discount; the authorized grand total is one iPaymu line.
     const promo = await createFirstPartyCheckout({

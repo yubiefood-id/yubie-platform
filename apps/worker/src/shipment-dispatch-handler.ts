@@ -121,10 +121,17 @@ export async function runShipmentDispatch(database: Database, correlationId: str
       continue;
     }
 
+    const pin = lease.delivery.pin as { latitude?: unknown; longitude?: unknown } | null | undefined;
+    const coordinatePair = pin && typeof pin.latitude === "number" && typeof pin.longitude === "number" &&
+      Number.isFinite(pin.latitude) && Number.isFinite(pin.longitude) &&
+      typeof lease.origin.latitude === "number" && Number.isFinite(lease.origin.latitude) &&
+      typeof lease.origin.longitude === "number" && Number.isFinite(lease.origin.longitude)
+      ? { origin: { latitude: lease.origin.latitude, longitude: lease.origin.longitude }, destination: { latitude: pin.latitude, longitude: pin.longitude } }
+      : null;
     const result = await provider.createBooking({
       referenceId: lease.referenceId,
-      origin: { contactName: lease.origin.contactName, contactPhone: lease.origin.contactPhone, address: lease.origin.address, ...(lease.origin.postalCode ? { postalCode: lease.origin.postalCode } : {}) },
-      destination: { contactName: name, contactPhone: phone, address, ...(postalCode ? { postalCode } : {}) },
+      origin: { contactName: lease.origin.contactName, contactPhone: lease.origin.contactPhone, address: lease.origin.address, ...(coordinatePair?.origin ?? (lease.origin.postalCode ? { postalCode: lease.origin.postalCode } : {})) },
+      destination: { contactName: name, contactPhone: phone, address, ...(coordinatePair?.destination ?? (postalCode ? { postalCode } : {})) },
       courierCompany: lease.courierCompany,
       courierServiceCode: lease.courierServiceCode,
       courierType: lease.courierType ?? lease.courierServiceCode,

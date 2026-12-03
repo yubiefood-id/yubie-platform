@@ -42,9 +42,10 @@ Tanggal: 2026-11-11 · Prasyarat: project Google Cloud ("yubie staging") sudah d
    ```
 3. Recreate container API (admission & pembayaran TIDAK tersentuh):
    `cd /opt/yubie/production && sudo docker compose -f docker-compose.prod.yml up -d --no-deps api`
-4. Verifikasi: `curl -s https://api.yubiefood.com/v1/auth/session | grep -o 'mapsAvailable[^,]*'` → harus `mapsAvailable":true`.
-5. Uji cepat tombol 📍 di https://yubiefood.com/checkout — alamat/kota/kode pos harus terisi.
-6. Rollback bila perlu: kembalikan `MAPS_PROVIDER=disabled` (hapus/ kosongkan kedua baris) lalu ulangi langkah 3.
+4. Verifikasi: `curl -s https://yubiefood.com/api/auth/session | grep -o 'mapsAvailable[^,]*'` → harus `mapsAvailable":true`.
+5. Untuk pengujian localhost, gunakan fixture Playwright untuk Maps dan geolokasi atau isi alamat manual. Proxy lokasi produksi membutuhkan header ingress Cloudflare tepercaya.
+6. Uji cepat tombol 📍 di https://yubiefood.com/checkout — alamat/kota/kode pos terisi setelah konfirmasi titik jika komponennya tersedia.
+7. Rollback bila perlu: kembalikan `MAPS_PROVIDER=disabled` (hapus/ kosongkan kedua baris) lalu ulangi langkah 3.
 
 ### B2. Browser key + Map ID → build web
 
@@ -58,7 +59,7 @@ Tanggal: 2026-11-11 · Prasyarat: project Google Cloud ("yubie staging") sudah d
    cd apps/web && npx wrangler deploy -c wrangler.prod.jsonc
    ```
 2. (Opsional, agar CI ikut membakarnya di RC berikutnya) GitHub → repo → Settings → Secrets and variables → Actions → **New repository secret** dua kali: `GOOGLE_MAPS_BROWSER_KEY` dan `GOOGLE_MAPS_MAP_ID`.
-3. Verifikasi pasca-deploy: pin peta muncul setelah tombol lokasi / pilih saran pencarian; geser pin memperbarui alamat.
+3. Verifikasi pasca-deploy: pin peta muncul setelah tombol lokasi / pilih saran pencarian; geser pin dan konfirmasi untuk memperbarui alamat.
 4. Rollback: deploy ulang build tanpa dua env tersebut (peta mematangkan diri jadi pesan "Peta belum dapat dimuat", pengisian manual tetap jalan).
 
 ## Bagian C — Batasan & biaya (sudah terpasang di kode)

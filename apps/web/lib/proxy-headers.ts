@@ -109,7 +109,7 @@ export function attemptKeyForCart(held: HeldAttempt | null, fingerprint: string,
   return { key: freshKey, fingerprint };
 }
 
-export type CheckoutUiOutcome = "redirect" | "preview" | "pending" | "unavailable" | "sold_out" | "invalid" | "quote_stale" | "failed";
+export type CheckoutUiOutcome = "redirect" | "preview" | "pending" | "unavailable" | "sold_out" | "shipping_unavailable" | "provider_refused" | "invalid" | "quote_stale" | "failed";
 
 const PENDING_CODES = new Set(["PENDING_RECONCILIATION", "PROVIDER_UNAVAILABLE", "API_TIMEOUT", "IDEMPOTENCY_KEY_REUSED"]);
 
@@ -118,7 +118,9 @@ export function classifyCheckoutResponse(status: number, payload: { code?: unkno
   if (status === 201 && data?.mode === "live" && typeof data.redirectUrl === "string") return "redirect";
   if (status >= 200 && status < 300 && data?.status === "preview") return "preview";
   const code = typeof payload?.code === "string" ? payload.code : null;
-  if (code === "CHECKOUT_DISABLED" || code === "CHECKOUT_SAFETY_HOLD" || code === "SHIPPING_UNAVAILABLE" || code === "FEATURE_DISABLED" || code === "PROMOTION_UNAVAILABLE") return "unavailable";
+  if (code === "CHECKOUT_DISABLED" || code === "CHECKOUT_SAFETY_HOLD" || code === "FEATURE_DISABLED" || code === "PROMOTION_UNAVAILABLE") return "unavailable";
+  if (code === "SHIPPING_UNAVAILABLE") return "shipping_unavailable";
+  if (code === "PAYMENT_CREATE_REFUSED" && status === 400) return "provider_refused";
   if (code === "INSUFFICIENT_INVENTORY" || code === "UNAVAILABLE_LINE") return "sold_out";
   // Server refused the selected shipping quote (expired / cart changed): the
   // customer re-picks a delivery option; nothing was charged.

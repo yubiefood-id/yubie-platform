@@ -324,7 +324,7 @@ export interface DispatchLease {
   courierServiceName: string | null;
   courierType: string | null;
   deliveryType: string | null;
-  origin: { contactName: string; contactPhone: string; address: string; postalCode: string | null } | null;
+  origin: { contactName: string; contactPhone: string; address: string; postalCode: string | null; latitude: number | null; longitude: number | null } | null;
 }
 
 function mapLease(c: Record<string, unknown>): Omit<DispatchLease, "intentId" | "attempts" | "maxAttempts"> {
@@ -350,7 +350,7 @@ function mapLease(c: Record<string, unknown>): Omit<DispatchLease, "intentId" | 
     courierType: c.service_type ? String(c.service_type) : null,
     deliveryType: c.delivery_type ? String(c.delivery_type) : null,
     origin: originPresent
-      ? { contactName: String(c.origin_contact_name), contactPhone: String(c.origin_contact_phone), address: String(c.origin_address), postalCode: c.origin_postal_code ? String(c.origin_postal_code) : null }
+      ? { contactName: String(c.origin_contact_name), contactPhone: String(c.origin_contact_phone), address: String(c.origin_address), postalCode: c.origin_postal_code ? String(c.origin_postal_code) : null, latitude: c.origin_latitude == null ? null : Number(c.origin_latitude), longitude: c.origin_longitude == null ? null : Number(c.origin_longitude) }
       : null,
   };
 }

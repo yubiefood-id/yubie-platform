@@ -17,6 +17,7 @@ export type ErrorCode =
   | "shipping_unavailable"
   | "shipping_quote_stale"
   | "checkout_safety_hold"
+  | "payment_create_refused"
   | "validation"
   | "unauthorized"
   | "forbidden"
@@ -35,6 +36,7 @@ export interface AppError {
   message: string;
   retryable: boolean;
   requestId: string;
+  providerHttpStatus?: number;
 }
 
 export interface Result<T> {

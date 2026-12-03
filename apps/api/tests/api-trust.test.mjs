@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { handleRequest, setAppContext } from "../dist/index.js";
+import { issueCustomerPinToken } from "../dist/customer-security.js";
 import {
   AllowlistAttributionPolicy,
   CryptoSessionTokenService,
@@ -210,12 +211,17 @@ test("checkout failures map to honest client codes", async () => {
     const context = buildContext();
     setAppContext(context);
 
-    // Definitive provider rejection -> 400 INVALID_REQUEST, no fake success.
+    // Local validation and a definitive upstream refusal share HTTP 400 with distinct codes.
     stubProvider.created = 0;
     stubProvider.mode = "reject";
-    const rejected = await post("/v1/checkouts", checkoutBody, { "idempotency-key": "map-1" });
+    const invalid = await post("/v1/checkouts", { ...checkoutBody, customerEmail: "bad" }, { "idempotency-key": "map-invalid" });
+    assert.equal(invalid.status, 400);
+    assert.equal((await invalid.json()).code, "INVALID_REQUEST");
+    assert.equal(stubProvider.created, 0);
+    const rejected = await post("/v1/checkouts", checkoutBody, { "idempotency-key": "map-1", "x-request-id": "support-refusal-fixture" });
     assert.equal(rejected.status, 400);
-    assert.equal((await rejected.json()).code, "INVALID_REQUEST");
+    assert.deepEqual(await rejected.json(), { ok: false, code: "PAYMENT_CREATE_REFUSED" });
+    assert.equal(rejected.headers.get("x-request-id"), "support-refusal-fixture");
     assert.equal(stubProvider.created, 1);
 
     // Ambiguous provider outcome -> retryable 503 PROVIDER_UNAVAILABLE.
@@ -230,6 +236,25 @@ test("checkout failures map to honest client codes", async () => {
     const soldOut = await post("/v1/checkouts", checkoutBody, { "idempotency-key": "map-3" });
     assert.equal(soldOut.status, 409);
     assert.equal((await soldOut.json()).code, "INSUFFICIENT_INVENTORY");
+  });
+});
+
+test("checkout rejects a pin proved for a different city before calling the provider", async () => {
+  await withEnv({ YUBIE_ENV: "development" }, async () => {
+    const context = buildContext();
+    setAppContext(context);
+    stubProvider.created = 0;
+    const browser = "a".repeat(43);
+    const point = { latitude: -6.81, longitude: 107.61 };
+    const validationToken = issueCustomerPinToken({ ...point, address: { city: "Kota Bandung" } }, browser, context);
+    const body = { ...checkoutBody, delivery: {
+      phone: "+6281234567890", address: "Jl. Fixture No. 1", city: "Kabupaten Bogor",
+      pin: { ...point, source: "map", confirmed: true, validationToken },
+    } };
+    const rejected = await post("/v1/checkouts", body, { cookie: "yubie_browser=" + browser, "idempotency-key": "pin-city-mismatch" });
+    assert.equal(rejected.status, 400);
+    assert.deepEqual(await rejected.json(), { ok: false, code: "DELIVERY_PIN_INVALID" });
+    assert.equal(stubProvider.created, 0);
   });
 });
 
