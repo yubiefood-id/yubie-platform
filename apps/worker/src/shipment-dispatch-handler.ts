@@ -56,6 +56,7 @@ export async function runShipmentDispatch(database: Database, correlationId: str
     const phone = typeof lease.delivery.phone === "string" ? lease.delivery.phone : (lease.customerPhone ?? "");
     const address = typeof lease.delivery.address === "string" ? lease.delivery.address : "";
     const postalCode = typeof lease.delivery.postalCode === "string" ? lease.delivery.postalCode : null;
+    const destinationNote = typeof lease.delivery.notes === "string" ? lease.delivery.notes.trim() : "";
     const name = (typeof lease.delivery.name === "string" ? lease.delivery.name : "") || (lease.customerName ?? "Pelanggan Yubie");
     if (!phone || !address) {
       await repo.blockDispatch({ shipmentId: lease.shipmentId, intentId: lease.intentId, orderId: lease.orderId, reason: "DESTINATION_INCOMPLETE" }, new Date().toISOString());
@@ -141,7 +142,7 @@ export async function runShipmentDispatch(database: Database, correlationId: str
     const result = await provider.createBooking({
       referenceId: lease.referenceId,
       origin: { contactName: lease.origin.contactName, contactPhone: lease.origin.contactPhone, address: lease.origin.address, ...route.origin },
-      destination: { contactName: name, contactPhone: phone, address, ...route.destination },
+      destination: { contactName: name, contactPhone: phone, address, ...(destinationNote ? { note: destinationNote } : {}), ...route.destination },
       courierCompany: lease.courierCompany,
       courierServiceCode: lease.courierServiceCode,
       courierType: lease.courierType ?? lease.courierServiceCode,
