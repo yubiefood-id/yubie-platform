@@ -475,7 +475,7 @@ export function CheckoutView() {
               <summary>Detail tambahan</summary>
               <label>Nama penerima<input value={form.name} onChange={event => setForm({ ...form, name: event.target.value })} autoComplete="name" maxLength={80} /></label>
             </details>
-            <label className="wide">Catatan pengiriman (opsional)<textarea rows={2} maxLength={DELIVERY_NOTES_LIMIT} value={form.notes} onChange={event => setForm(current => ({ ...current, notes: event.target.value }))} aria-invalid={notesTooLong} aria-describedby="checkout-delivery-notes-hint" /></label>
+            <label className="wide"><span id="checkout-delivery-notes-label">Catatan pengiriman (opsional)</span><textarea id="checkout-delivery-notes" aria-labelledby="checkout-delivery-notes-label" rows={2} maxLength={DELIVERY_NOTES_LIMIT} value={form.notes} onChange={event => setForm(current => ({ ...current, notes: event.target.value }))} aria-invalid={notesTooLong} aria-describedby="checkout-delivery-notes-hint" /></label>
             <small id="checkout-delivery-notes-hint" className="checkout-note wide">{notesTooLong ? "Catatan alamat tersimpan melebihi 240 karakter. Ringkas catatan sebelum melanjutkan." : "Rumah, gedung, unit, RT/RW, atau petunjuk kurir. Periksa kembali jika alamat berubah."}</small>
             <label className="wide">Alamat lengkap<textarea id="checkout-address" rows={3} maxLength={240} value={form.address} onChange={event => editDestination("address", event.target.value)} autoComplete="street-address" required /></label>
             <label>Kode pos<input value={form.postalCode} maxLength={12} onChange={event => editDestination("postalCode", event.target.value)} inputMode="numeric" autoComplete="postal-code" /></label>
