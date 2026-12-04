@@ -36,9 +36,12 @@ export async function processGrowthEmail(store: OperationsOutbox, deps: GrowthEm
   for (const event of events) {
     try {
       const lead = await deps.growth.getB2bLeadById(event.aggregateId);
-      if (!lead.ok || !lead.value) {
-        // A claimed event whose lead cannot be rehydrated is undeliverable by
-        // any retry — release it instead of burning the attempt budget.
+      // A failed lookup is not proof that the lead is missing. Keep the
+      // notification retryable under the existing bounded outbox policy.
+      if (!lead.ok) throw new Error("GROWTH_EMAIL_LEAD_LOOKUP_FAILED");
+      if (!lead.value) {
+        // A successful lookup with no lead is undeliverable; acknowledge it
+        // rather than burning the attempt budget.
         await store.complete(event);
         console.error(JSON.stringify({ level: "warn", event: "growth.email.lead_missing", leadId: event.aggregateId, eventType: event.eventType }));
         completed++;
