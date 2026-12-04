@@ -59,6 +59,25 @@ test('an unhittable lead releases the event instead of burning retries', async (
   assert.equal(deps.sent.length, 0);
 });
 
+test('a failed lead lookup remains retryable instead of losing the enquiry notification', async () => {
+  const deps = makeDeps();
+  let available = false;
+  deps.growth.getB2bLeadById = async () => available
+    ? { ok: true, value: LEAD }
+    : { ok: false, error: { code: 'unavailable', message: 'Synthetic lookup outage', retryable: true } };
+  const runtime = { growth: deps.growth, audit: deps.audit, email: deps.email, config: CONFIG };
+  assert.deepEqual(await processGrowthEmail(deps.store, runtime), { completed: 0, failed: 2 });
+  assert.deepEqual(deps.failed, ['e1', 'e2']);
+  assert.deepEqual(deps.completed, []);
+  assert.deepEqual(deps.sent, []);
+  assert.deepEqual(deps.audited, []);
+  available = true;
+  assert.deepEqual(await processGrowthEmail(deps.store, runtime), { completed: 2, failed: 0 });
+  assert.deepEqual(deps.completed, ['e1', 'e2']);
+  assert.equal(deps.sent.length, 2);
+  assert.deepEqual(deps.audited, ['b2b.enquiry_emailed', 'b2b.enquiry_ack_sent']);
+});
+
 test('acknowledgment off skips only the ack event', async () => {
   const deps = makeDeps();
   const result = await processGrowthEmail(deps.store, { growth: deps.growth, audit: deps.audit, email: deps.email, config: { ...CONFIG, ackEnabled: false } });
