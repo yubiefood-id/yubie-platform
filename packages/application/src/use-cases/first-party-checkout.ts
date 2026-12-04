@@ -20,6 +20,7 @@ import {
   type OrderTotals,
   type PaymentProviderKind,
   type PaymentRecord,
+  type ShippingQuoteOrigin,
 } from "@yubie/domain";
 import type {
   Clock,
@@ -66,6 +67,10 @@ export interface CreateFirstPartyCheckoutInput {
   /** SHIPPING_POLICY name; resolved server-side, never client-supplied. */
   shippingPolicy?: string;
   requireApprovedShipping?: boolean;
+  /** A boundary-verified destination can claim an existing city benefit. */
+  verifiedCityCoverage?: boolean;
+  /** Only an existing principal-scoped idempotency result may be returned. */
+  replayOnly?: boolean;
   /**
    * Server-issued quote id from POST /v1/shipping/rates (ADR-014 courier
    * path). The stored quote — never a browser amount — prices the order; a
@@ -168,7 +173,7 @@ function outcomeResult(outcome: StoredCheckoutOutcome): CheckoutResult {
     return err({ code: "pending_reconciliation", message: outcome.message, retryable: true, requestId: "checkout" });
   }
   if (outcome.kind === "failure") {
-    const code = outcome.error.code === "validation" ? "validation" : "unavailable";
+    const code = outcome.error.code === "payment_create_refused" || outcome.error.code === "validation" ? outcome.error.code : "unavailable";
     return err({ code, message: outcome.error.message, retryable: outcome.error.retryable, requestId: "checkout" });
   }
   return err({ code: "conflict", message: "Stored idempotent response unreadable; use a new Idempotency-Key.", retryable: false, requestId: "checkout" });
@@ -332,6 +337,7 @@ export async function createFirstPartyCheckout(
         if (!stored.ok) return stored;
         if (stored.value) return replayStored(stored.value.responseJson);
       }
+      if (input.replayOnly) return err({ code: "delivery_pin_invalid", message: "Confirm the delivery point again.", retryable: false, requestId: "checkout" });
       const open = await openIntentOutcome(repos, input.idempotencyPrincipal, intentHash, principals);
       if (!open) return null;
       if (idempotencyKey) {
@@ -376,7 +382,7 @@ export async function createFirstPartyCheckout(
     customerEmail: input.customerEmail,
     customerPhone: phone?.e164 ?? null,
     customerName: input.customerName ?? null,
-    delivery: input.delivery ?? null,
+    delivery: input.delivery ? { ...input.delivery } : null,
     currency: "IDR",
     totals,
     totalAmount: totals.grandTotalAmount,
@@ -423,8 +429,9 @@ export async function createFirstPartyCheckout(
         return outcomeResult(open);
       }
       if(await repos.inventory.checkoutFrozen?.() || await repos.payments.hasFinancialException())throw new CheckoutSafetyHoldError();
+      let quotedOrigin: ShippingQuoteOrigin | undefined;
       if (input.requireApprovedShipping) {
-        const approved = await repos.shipping?.authorize(input.delivery?.city ?? "", deps.clock.now());
+        const approved = input.verifiedCityCoverage === false ? null : await repos.shipping?.authorize(input.delivery?.city ?? "", deps.clock.now());
         if (approved) {
           shipping = approved;
           draftOrder.shipping = approved;
@@ -441,6 +448,7 @@ export async function createFirstPartyCheckout(
               now,
             });
             if (subsidized) {
+              quotedOrigin = subsidized.quotedOrigin;
               shipping = subsidizedOrderShipping(subsidized);
               draftOrder.shipping = shipping;
             }
@@ -457,6 +465,7 @@ export async function createFirstPartyCheckout(
             now,
           });
           if (!quote) throw new ShippingQuoteStaleError();
+          quotedOrigin = quote.quotedOrigin;
           shipping = courierOrderShipping(quote);
           courierTaxAmount = quote.taxAmountIdr;
           draftOrder.shipping = shipping;
@@ -474,6 +483,7 @@ export async function createFirstPartyCheckout(
           now,
         });
         if (!quote) throw new ShippingQuoteStaleError();
+        quotedOrigin = quote.quotedOrigin;
         shipping = courierOrderShipping(quote);
         courierTaxAmount = quote.taxAmountIdr;
         draftOrder.shipping = shipping;
@@ -486,6 +496,11 @@ export async function createFirstPartyCheckout(
       totals = buildOrderTotals(subtotalAmount, shipping.amount, courierTaxAmount, promotion?.quote.discountAmount ?? 0);
       if (!isPayableTotal(totals.grandTotalAmount)) throw new CheckoutTotalError();
       draftOrder.totals = totals; draftOrder.totalAmount = totals.grandTotalAmount; paymentIntent.amount = totals.grandTotalAmount;
+      // Postal and manually fulfilled V1 orders do not need an exact point.
+      if (input.checkoutVersion !== 3 && draftOrder.delivery?.pin &&
+          (!quotedOrigin || !("latitude" in quotedOrigin))) {
+        delete draftOrder.delivery.pin;
+      }
       await repos.orders.save(draftOrder);
       if(idempotencyKey){
         const bound=await repos.idempotency.attachResource(claimInput,orderId);
@@ -571,7 +586,7 @@ export async function createFirstPartyCheckout(
       // return the same failure instead of a fake success.
       const failure: StoredCheckoutOutcome = {
         kind: "failure",
-        error: { code: "validation", message: "Payment provider rejected the checkout request.", retryable: false },
+        error: { code: "payment_create_refused", message: "Payment provider rejected the checkout request.", retryable: false },
       };
       const confirmed = await deps.tx.run("checkout.provider_failed", async (repos) => {
         const fresh = await lockCheckout(repos, paymentIntent.id, orderId);
@@ -586,7 +601,7 @@ export async function createFirstPartyCheckout(
         return null;
       });
       if (confirmed) return outcomeResult(confirmed);
-      return err({ code: "validation", message: "Payment provider rejected the checkout request; nothing was charged. Retry with a new Idempotency-Key.", retryable: false, requestId: "checkout" });
+      return err({ ...failure.error, code: "payment_create_refused", requestId: "checkout", ...(session.error.providerHttpStatus !== undefined ? { providerHttpStatus: session.error.providerHttpStatus } : {}) });
     }
 
     // AMBIGUOUS create (timeout / unreachable / 5xx): a session may exist at
@@ -610,6 +625,7 @@ export async function createFirstPartyCheckout(
       message: pendingMessage,
       retryable: true,
       requestId: "checkout",
+      ...(session.error.providerHttpStatus !== undefined ? { providerHttpStatus: session.error.providerHttpStatus } : {}),
     });
   }
 

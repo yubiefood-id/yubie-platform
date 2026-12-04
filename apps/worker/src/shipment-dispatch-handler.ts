@@ -121,10 +121,27 @@ export async function runShipmentDispatch(database: Database, correlationId: str
       continue;
     }
 
+    const pin = lease.delivery.pin as { latitude?: unknown; longitude?: unknown } | null | undefined;
+    const quoted = lease.quotedOrigin as { latitude?: unknown; longitude?: unknown; postalCode?: unknown } | null;
+    const originLocation = quoted ?? { postalCode: lease.origin.postalCode };
+    const coordinateRoute = typeof originLocation.latitude === "number" && Number.isFinite(originLocation.latitude) &&
+      typeof originLocation.longitude === "number" && Number.isFinite(originLocation.longitude) &&
+      typeof pin?.latitude === "number" && Number.isFinite(pin.latitude) &&
+      typeof pin.longitude === "number" && Number.isFinite(pin.longitude)
+      ? { origin: { latitude: originLocation.latitude, longitude: originLocation.longitude }, destination: { latitude: pin.latitude, longitude: pin.longitude } }
+      : null;
+    const route = coordinateRoute ?? (typeof originLocation.postalCode === "string" && originLocation.postalCode && postalCode
+      ? { origin: { postalCode: originLocation.postalCode }, destination: { postalCode } }
+      : null);
+    if (!route) {
+      await repo.blockDispatch({ shipmentId: lease.shipmentId, intentId: lease.intentId, orderId: lease.orderId, reason: "QUOTED_ROUTE_INCOMPLETE" }, new Date().toISOString());
+      increment("shipment_dispatch_blocked_total");
+      continue;
+    }
     const result = await provider.createBooking({
       referenceId: lease.referenceId,
-      origin: { contactName: lease.origin.contactName, contactPhone: lease.origin.contactPhone, address: lease.origin.address, ...(lease.origin.postalCode ? { postalCode: lease.origin.postalCode } : {}) },
-      destination: { contactName: name, contactPhone: phone, address, ...(postalCode ? { postalCode } : {}) },
+      origin: { contactName: lease.origin.contactName, contactPhone: lease.origin.contactPhone, address: lease.origin.address, ...route.origin },
+      destination: { contactName: name, contactPhone: phone, address, ...route.destination },
       courierCompany: lease.courierCompany,
       courierServiceCode: lease.courierServiceCode,
       courierType: lease.courierType ?? lease.courierServiceCode,

@@ -19,6 +19,7 @@ const REVERSE_BODY = {
 
 test.beforeEach(async ({ page, context }) => {
   await syntheticCommerceReads(context);
+  await context.route("https://maps.googleapis.com/maps/api/js?**", route => route.abort());
   await page.addInitScript(() => sessionStorage.setItem("yubie.promo.dismissed.v1", "1"));
   await page.addInitScript(() => {
     Object.defineProperty(navigator.geolocation, "getCurrentPosition", {
@@ -38,50 +39,117 @@ test.beforeEach(async ({ page, context }) => {
   await page.route("**/api/locations/reverse-geocode", async (route) => {
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(REVERSE_BODY) });
   });
+  await page.route("**/api/locations/confirm", route => route.fulfill({ json: { ok: true, data: { validationToken: "synthetic-proof", selection: REVERSE_BODY.data } } }));
   await page.route("**/api/checkout/quote", async (route) => {
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, data: { subtotalAmount: 9000, discountAmount: 0, shippingAmount: 0, totalAmount: 9000, currency: "IDR", stockAvailable: true, shippingAvailable: true } }) });
   });
 });
 
-test("activate location autofills the address and free-shipping city from the server preview", async ({ page }) => {
+test("manual city works when Maps is unavailable and payment admission is disabled", async ({ page }) => {
+  await page.route("**/api/auth/session", route => route.fulfill({ json: { ok: true, data: { authenticated: false, mapsAvailable: false } } }));
+  await page.route("**/api/checkout/session", route => route.fulfill({ json: { ok: true, data: { ready: true, admission: "disabled" } } }));
+  await page.goto("/products");
+  await page.getByRole("button", { name: "Tambah", exact: true }).first().click();
+  await page.goto("/checkout");
+  await page.getByLabel("Email").fill("manual@example.invalid");
+  await page.getByLabel("No. WhatsApp").fill("080000000000");
+  await page.getByLabel("Alamat lengkap").fill("Jl. Manual No. 9");
+  const quoteRequest = page.waitForRequest("**/api/checkout/quote");
+  await page.getByLabel("Kota / Kabupaten", { exact: true }).fill("kabupaten bogor");
+  expect((await quoteRequest).postDataJSON().delivery.city).toBe("Kabupaten Bogor");
+  await expect(page.getByText(/Gratis ongkir ke Kabupaten Bogor/)).toBeVisible();
+  await expect(page.getByText("Pembayaran baru belum dibuka.", { exact: false })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Bayar Rp/ })).toBeDisabled();
+});
+
+test("GPS waits for confirmation before filling the delivery address", async ({ page }) => {
   await page.goto("/products");
   await page.getByRole("button", { name: "Tambah", exact: true }).first().click();
   await page.goto("/checkout");
   await page.getByLabel("Email").fill("browser-test@example.invalid");
   await page.getByLabel("No. WhatsApp").fill("080000000000");
 
-  await expect(page.getByText(/Kota pengiriman terisi otomatis/)).toBeVisible();
-  await page.getByRole("button", { name: "📍 Aktifkan lokasi saya" }).click();
+  await page.getByRole("button", { name: "Gunakan lokasi saya" }).click();
+  await expect(page.getByLabel("Alamat lengkap")).toHaveValue("");
+  await page.getByRole("button", { name: "Konfirmasi titik pengiriman" }).click();
 
   await expect(page.getByRole("textbox", { name: "Alamat lengkap" })).toHaveValue(/Cibinong/);
   await expect(page.getByRole("textbox", { name: "Kode pos" })).toHaveValue("16911");
-  await expect(page.getByText(/Lokasi terdeteksi \(±30 m\)/)).toBeVisible();
-  // City has no manual field: the free-ongkir hint proves it resolved to the
-  // approved coverage string ("Kabupaten Bogor") from the GPS preview.
-  await expect(page.getByText(/🚚 Gratis ongkir — pengiriman ke Kabupaten Bogor gratis \(Rp0\)/)).toBeVisible();
+  await expect(page.getByText(/Gratis ongkir dapat berlaku di Kabupaten Bogor/)).toBeVisible();
   await expect(page.getByText(/Gratis ongkir ke Kabupaten Bogor/)).toBeVisible();
 });
 
-test("an uncovered GPS city prices honestly without a manual city field", async ({ page }) => {
-  await page.route("**/api/locations/reverse-geocode", async (route) => {
-    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
-      ok: true,
-      data: {
-        label: "Jl. Margonda Raya No. 1, Depok, Kota Bogor, Jawa Barat 16423",
-        latitude: -6.4, longitude: 106.8,
-        address: { province: "Jawa Barat", city: "Kota Bogor", district: "Beji", postalCode: "16423" },
-      },
-    }) });
+for (const [scenario, message] of [
+  [1, /Izin lokasi ditolak/],
+  [3, /Waktu mencari lokasi habis/],
+  [500, /Lokasi belum cukup akurat/],
+] as const) {
+  test(`GPS outcome ${scenario} preserves manual entry`, async ({ page }) => {
+    await page.goto("/products");
+    await page.getByRole("button", { name: "Tambah", exact: true }).first().click();
+    await page.goto("/checkout");
+    await page.evaluate(value => {
+      Object.defineProperty(navigator.geolocation, "getCurrentPosition", {
+        configurable: true,
+        value: (success: PositionCallback, failure: PositionErrorCallback) => {
+          if (value === 500) success({ coords: { latitude: -6.48, longitude: 106.85, accuracy: 500 } } as GeolocationPosition);
+          else failure({ code: value } as GeolocationPositionError);
+        },
+      });
+    }, scenario);
+    await page.getByRole("button", { name: "Gunakan lokasi saya" }).click();
+    await expect(page.getByText(message)).toBeVisible();
+    const confirm = page.getByRole("button", { name: "Konfirmasi titik pengiriman" });
+    if (scenario === 500) await expect(confirm).toBeDisabled();
+    else await expect(confirm).toHaveCount(0);
+    await page.getByRole("button", { name: "Masukkan alamat manual" }).click();
+    await expect(page.getByLabel("Alamat lengkap")).toBeFocused();
+  });
+}
+
+test("a changed address immediately drops the previous courier option", async ({ page }) => {
+  await page.route("**/api/checkout/quote", route => route.fulfill({ json: { ok: true, data: {
+    subtotalAmount: 9000, discountAmount: 0, shippingAmount: null, totalAmount: null, stockAvailable: true, shippingAvailable: false,
+  } } }));
+  await page.route("**/api/shipping/rates", route => {
+    const address = route.request().postDataJSON().delivery.address;
+    const options = address === "Jl. Courier No. 9" ? [{ quoteId: "quote-first", courierCompany: "JNE", courierServiceCode: "REG", courierServiceName: "Reguler", totalShippingIdr: 12000 }] : [];
+    return route.fulfill({ json: { ok: true, data: { shipping: { mode: options.length ? "courier" : "unavailable", options, validUntil: new Date(Date.now() + 600_000).toISOString() } } } });
   });
   await page.goto("/products");
   await page.getByRole("button", { name: "Tambah", exact: true }).first().click();
   await page.goto("/checkout");
-  await page.getByRole("button", { name: "📍 Aktifkan lokasi saya" }).click();
+  await page.getByLabel("Email").fill("manual@example.invalid");
+  await page.getByLabel("No. WhatsApp").fill("080000000000");
+  await page.getByLabel("Alamat lengkap").fill("Jl. Courier No. 9");
+  await page.getByLabel("Kota / Kabupaten").fill("Kota Bandung");
+  await page.getByLabel("Kode pos").fill("40115");
+  await expect(page.getByRole("radio", { name: /Reguler/ })).toBeChecked();
+  await page.getByLabel("Alamat lengkap").fill("Jl. Courier No. 10");
+  // The old quote disappears while the replacement quote is still pending.
+  await expect(page.getByRole("radio", { name: /Reguler/ })).toHaveCount(0, { timeout: 200 });
+  await expect(page.getByRole("button", { name: "Pembayaran belum tersedia", exact: true })).toBeDisabled();
+});
 
-  await expect(page.getByRole("textbox", { name: "Alamat lengkap" })).toHaveValue(/Margonda/);
-  await expect(page.getByRole("textbox", { name: "Kode pos" })).toHaveValue("16423");
-  // No city combobox exists at all; the uncovered destination shows the honest
-  // coverage list and the courier pricing note (Biteship inert in this tier).
-  await expect(page.getByRole("combobox", { name: "Kota", exact: true })).toHaveCount(0);
-  await expect(page.getByText(/Gratis ongkir \(Rp0\) saat ini tersedia untuk: Kabupaten Bogor\. Di luar area itu/)).toBeVisible();
+test("a late pin confirmation cannot overwrite a manually edited address", async ({ page }) => {
+  let complete: () => void = () => {};
+  const pending = new Promise<void>(resolve => { complete = resolve; });
+  await page.route("**/api/locations/confirm", async route => {
+    await pending;
+    await route.fulfill({ json: { ok: true, data: { validationToken: "synthetic-proof", selection: REVERSE_BODY.data } } });
+  });
+  await page.goto("/products");
+  await page.getByRole("button", { name: "Tambah", exact: true }).first().click();
+  await page.goto("/checkout");
+  await page.getByRole("button", { name: "Gunakan lokasi saya" }).click();
+  const requested = page.waitForRequest("**/api/locations/confirm");
+  await page.getByRole("button", { name: "Konfirmasi titik pengiriman" }).click();
+  await requested;
+  await page.getByLabel("Alamat lengkap").fill("Jl. Manual No. 99");
+  const responded = page.waitForResponse("**/api/locations/confirm");
+  complete();
+  await (await responded).finished();
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await expect(page.getByLabel("Alamat lengkap")).toHaveValue("Jl. Manual No. 99");
+  await expect(page.getByText(/Titik pengiriman sudah dikonfirmasi/)).toHaveCount(0);
 });

@@ -13,3 +13,14 @@ test('quote never clamps a tampered quantity into an accepted purchase',async()=
  assert.throws(()=>app.priceCheckoutLines([{productId:'flour',sizeId:'250g',quantity:0}]),/quantity/);
  assert.throws(()=>app.priceCheckoutLines([{productId:'flour',sizeId:'250g',quantity:21}]),/quantity/);
 });
+
+test("city coverage is priced only when the HTTP boundary verified the delivery", async () => {
+  const lines = [{ productId: "flour", sizeId: "250g", quantity: 2 }];
+  const repos = { shipping: { authorize: async () => ({ amount: 0 }) }, inventory: { canFulfill: async () => true } };
+  const deps = { tx: { run: async (_name, fn) => fn(repos) }, clock: { now: () => "2026-11-30T00:00:00Z" } };
+  for (const verifiedCityCoverage of [false, true]) {
+    const quote = await app.quoteCheckout({ lines, city: "Kota Bandung", verifiedCityCoverage }, deps);
+    assert.equal(quote.value.shippingAvailable, verifiedCityCoverage);
+    assert.equal(quote.value.totalAmount, verifiedCityCoverage ? 70000 : null);
+  }
+});

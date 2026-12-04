@@ -10,6 +10,8 @@ import {
   applyIpaymuCallback,
   checkoutPrincipalKey,
   createFirstPartyCheckout,
+  shippingCartHash,
+  shippingDestinationHash,
 } from "@yubie/application";
 import { PostgresTransactionManager, closeDatabase, createDatabase } from "../dist/index.js";
 
@@ -107,13 +109,52 @@ test("Postgres invariants A, B, C, and E", { skip: !databaseUrl }, async () => {
 
     // A — one principal and one cart, two submits: one intent.
     const principal = guest(1);
-    const first = await createFirstPartyCheckout({ ...CART, idempotencyPrincipal: principal, idempotencyKey: "a-1" }, deps);
-    const second = await createFirstPartyCheckout({ ...CART, idempotencyPrincipal: principal, idempotencyKey: "a-2" }, deps);
+    const delivery = { phone: "080000000000", address: "Jl. Fixture No. 1", city: "Kota Bandung", pin: { latitude: -6.81, longitude: 107.61 } };
+    const first = await createFirstPartyCheckout({ ...CART, delivery, idempotencyPrincipal: principal, idempotencyKey: "a-1" }, deps);
+    const second = await createFirstPartyCheckout({ ...CART, delivery, idempotencyPrincipal: principal, idempotencyKey: "a-2" }, deps);
     assert.equal(first.ok, true);
     assert.equal(second.ok, true);
     assert.equal(second.value.checkoutToken, first.value.checkoutToken);
     const intents = await database.client`SELECT count(*)::int AS n FROM order_payments WHERE principal_key = ${principal}`;
     assert.equal(intents[0].n, 1, "A: one unresolved intent");
+    const [snapshot] = await database.client`SELECT delivery_jsonb FROM orders WHERE checkout_ref = ${first.value.checkoutRef}`;
+    assert.deepEqual(snapshot.delivery_jsonb, {
+      phone: delivery.phone, address: delivery.address, city: delivery.city,
+    }, "checkouts without coordinate bookings retain delivery text only");
+
+    // Verify a real quote is consumed and the needed coordinates survive the insert.
+    const quotedOrigin = { latitude: -6.8, longitude: 107.6 };
+    const courierPrincipal = guest(81);
+    const quoteId = "sq_coordinate_fixture";
+    await database.client`
+      INSERT INTO shipping_origins (id,label,contact_name,contact_phone,address,latitude,longitude,version,created_at,updated_at)
+      VALUES ('origin_fixture','Fixture warehouse','Fixture', '080000000000', 'Jl. Gudang Fixture',
+        ${quotedOrigin.latitude}, ${quotedOrigin.longitude}, 1, ${NOW}, ${NOW})
+    `;
+    await tx.run("checkout.coordinate-quote-fixture", async repos => {
+      const inserted = await repos.shippingQuotes.insert({
+        id: quoteId, principalKey: courierPrincipal, cartHash: shippingCartHash(CART.lines), destinationHash: shippingDestinationHash(delivery),
+        originId: "origin_fixture", quotedOrigin, parcelsDigest: "a".repeat(64),
+        courierCompany: "JNE", courierServiceCode: "reg", courierServiceName: null, serviceType: null, deliveryType: "scheduled",
+        offeredAmountIdr: 12000, providerAmountIdr: 12000, subsidyAmountIdr: 0, taxAmountIdr: 0,
+        taxPolicyVersion: "non-pkp-v1", currency: "IDR", status: "quoted", validUntil: "2026-10-20T00:20:00.000Z",
+        createdAt: NOW, consumedAt: null, orderId: null,
+      });
+      assert.equal(inserted.ok, true);
+    });
+    const courier = await createFirstPartyCheckout({
+      ...CART, delivery, idempotencyPrincipal: courierPrincipal, idempotencyKey: "coordinate-quote",
+      shippingQuoteId: quoteId, requireApprovedShipping: true, verifiedCityCoverage: false,
+    }, deps);
+    assert.equal(courier.ok, true, JSON.stringify(courier.error));
+    assert.equal(courier.value.shippingAmount, 12000);
+    const [coordinateOrder] = await database.client`
+      SELECT o.delivery_jsonb, q.status, q.quoted_origin FROM orders o
+      JOIN shipping_quotes q ON q.order_id=o.id WHERE q.id=${quoteId}
+    `;
+    assert.deepEqual(coordinateOrder.delivery_jsonb.pin, delivery.pin);
+    assert.deepEqual(coordinateOrder.quoted_origin, quotedOrigin);
+    assert.equal(coordinateOrder.status, "consumed");
 
     // B — leaked codes grant no discount; the authorized grand total is one iPaymu line.
     const promo = await createFirstPartyCheckout({

@@ -5,13 +5,15 @@ import {
   ok,
   productFamilies,
   resolveShippingTax,
+  type OrderDeliveryPoint,
   type OrderShipping,
   type ShippingQuoteRecord,
+  type ShippingQuoteOrigin,
   type SkuShippingProfileRecord,
   type SkuStorageClass,
   type UseCaseResult,
 } from "@yubie/domain";
-import type { ShippingProviderPort } from "../ports/shipping-provider.js";
+import type { RateLocation, ShippingProviderPort } from "../ports/shipping-provider.js";
 import type { ShippingQuoteStore, TransactionalRepositories } from "../ports.js";
 import { priceCheckoutLines } from "./checkout-quote.js";
 
@@ -38,13 +40,32 @@ export function shippingCartHash(lines: ReadonlyArray<{ productId: string; sizeI
 }
 
 /** Hash of WHERE it ships (routing fields only; notes never affect a courier rate; city is case-insensitive like coverage checks). */
-export function shippingDestinationHash(delivery: { address: string; city: string; postalCode?: string | null | undefined }): string {
+type QuoteDestination = {
+  address: string;
+  city: string;
+  postalCode?: string | null | undefined;
+  pin?: OrderDeliveryPoint | undefined;
+};
+
+export function shippingDestinationHash(delivery: QuoteDestination): string {
   return sha256Hex(JSON.stringify([
-    "shipping-dest-v1",
+    delivery.pin ? "shipping-dest-v2" : "shipping-dest-v1",
     delivery.address.trim(),
     delivery.city.trim().toLowerCase(),
     delivery.postalCode?.trim() || null,
+    ...(delivery.pin ? [delivery.pin.latitude, delivery.pin.longitude] : []),
   ]));
+}
+
+function rateLocations(
+  origin: ShippingOriginRecordLite,
+  delivery: QuoteDestination,
+): { origin: ShippingQuoteOrigin; destination: RateLocation } | null {
+  if (delivery.pin && origin.latitude !== null && origin.longitude !== null) {
+    return { origin: { latitude: origin.latitude, longitude: origin.longitude }, destination: delivery.pin };
+  }
+  const postalCode = delivery.postalCode?.trim();
+  return origin.postalCode && postalCode ? { origin: { postalCode: origin.postalCode }, destination: { postalCode } } : null;
 }
 
 export interface ShippingParcelItem {
@@ -172,7 +193,7 @@ export interface ShippingRatesDeps {
  * per keystroke. No HTTP call happens inside a transaction.
  */
 export async function requestShippingRates(
-  input: { principalKey: string; lines: ReadonlyArray<{ productId: string; sizeId: string; quantity: number }>; delivery: { address: string; city: string; postalCode?: string | null | undefined }; subsidizedFree?: { maxSubsidyIdr: number } | undefined },
+  input: { principalKey: string; lines: ReadonlyArray<{ productId: string; sizeId: string; quantity: number }>; delivery: QuoteDestination; verifiedCityCoverage?: boolean; subsidizedFree?: { maxSubsidyIdr: number } | undefined },
   deps: ShippingRatesDeps,
 ): Promise<UseCaseResult<ShippingRatesOutcome>> {
   const now = deps.clock.now();
@@ -183,7 +204,7 @@ export async function requestShippingRates(
     return err({ code: "validation", message: "Cart lines are unavailable for shipping.", retryable: false, requestId: "shipping" });
   }
 
-  const covered = await deps.tx.run("shipping.coverage", async (repos) => (repos.shipping ? repos.shipping.authorize(input.delivery.city, now) : null));
+  const covered = input.verifiedCityCoverage === false ? null : await deps.tx.run("shipping.coverage", async (repos) => (repos.shipping ? repos.shipping.authorize(input.delivery.city, now) : null));
   if (covered) {
     // Issue #73 P0-C: free coverage stays Rp0 for the customer, but when the
     // owner has armed the subsidy lever the server still resolves a REAL
@@ -195,10 +216,10 @@ export async function requestShippingRates(
     // rather than rejecting an operator-approved promotion.
     const subsidy = input.subsidizedFree;
     if (!subsidy || !deps.provider || !deps.quotes || !deps.origins || !deps.profiles) return ok({ mode: "free_promotional" });
-    const freePostal = input.delivery.postalCode?.trim() ?? "";
-    if (!freePostal) return ok({ mode: "free_promotional" });
+    if (!input.delivery.pin && !input.delivery.postalCode?.trim()) return ok({ mode: "free_promotional" });
     const freeOrigin = await deps.origins.findActive(now);
-    if (!freeOrigin || !freeOrigin.postalCode) return ok({ mode: "free_promotional" });
+    const freeLocations = freeOrigin && rateLocations(freeOrigin, input.delivery);
+    if (!freeOrigin || !freeLocations) return ok({ mode: "free_promotional" });
     const freeSkus = priced.map((line) => checkoutLineSku(line.productId, line.sizeId)).filter((sku): sku is string => sku !== null);
     const freeProfiles = new Map((await deps.profiles.findEffective(freeSkus, now)).map((profile) => [profile.sku, profile]));
     const freeParcel = parcelizeCheckout(input.lines, freeProfiles);
@@ -212,8 +233,7 @@ export async function requestShippingRates(
       return ok({ mode: "free_promotional_subsidized", quoteId: quote.id, courierCompany: quote.courierCompany, courierServiceCode: quote.courierServiceCode, courierServiceName: quote.courierServiceName, providerAmountIdr: quote.providerAmountIdr, subsidyAmountIdr: quote.subsidyAmountIdr, validUntil: quote.validUntil });
     }
     const freeRates = await deps.provider.getRates({
-      origin: { postalCode: freeOrigin.postalCode },
-      destination: { postalCode: freePostal },
+      ...freeLocations,
       couriers: deps.couriers ?? undefined,
       items: freeParcel.items.map((item) => ({
         name: item.name, category: item.category, sku: item.sku, valueIdr: item.valueIdr, quantity: item.quantity, weightGrams: item.weightGrams,
@@ -232,6 +252,7 @@ export async function requestShippingRates(
       cartHash: freeCartHash,
       destinationHash: freeDestinationHash,
       originId: freeOrigin.id,
+      quotedOrigin: freeLocations.origin,
       parcelsDigest: parcelsDigest(freeParcel.items),
       courierCompany: compliant.courierCompany,
       courierServiceCode: compliant.courierServiceCode,
@@ -259,12 +280,14 @@ export async function requestShippingRates(
     return ok({ mode: "free_promotional_subsidized", quoteId: subsidizedQuote.id, courierCompany: subsidizedQuote.courierCompany, courierServiceCode: subsidizedQuote.courierServiceCode, courierServiceName: subsidizedQuote.courierServiceName, providerAmountIdr: subsidizedQuote.providerAmountIdr, subsidyAmountIdr: subsidizedQuote.subsidyAmountIdr, validUntil: freeValidUntil });
   }
 
-  const postalCode = input.delivery.postalCode?.trim() ?? "";
-  if (!postalCode) return ok({ mode: "unavailable", reason: "missing_postal_code" });
+  const postalCode = input.delivery.postalCode?.trim();
+  if (!postalCode && !input.delivery.pin) return ok({ mode: "unavailable", reason: "missing_postal_code" });
   if (!deps.provider) return ok({ mode: "unavailable", reason: "provider_unconfigured" });
 
   const origin = deps.origins ? await deps.origins.findActive(now) : null;
-  if (!origin || !origin.postalCode) return ok({ mode: "unavailable", reason: "no_origin" });
+  if (!origin) return ok({ mode: "unavailable", reason: "no_origin" });
+  const locations = rateLocations(origin, input.delivery);
+  if (!locations) return ok({ mode: "unavailable", reason: postalCode ? "no_origin" : "missing_postal_code" });
 
   const skus = priced
     .map((line) => checkoutLineSku(line.productId, line.sizeId))
@@ -284,13 +307,13 @@ export async function requestShippingRates(
     const reusable = await deps.quotes.listUsable({ principalKey: input.principalKey, cartHash, destinationHash, now });
     const paidQuotes = reusable.ok ? reusable.value.filter((quote) => quote.subsidyAmountIdr === 0) : [];
     if (paidQuotes.length > 0) {
-      return ok({ mode: "courier", options: paidQuotes.map(quoteToOption), validUntil: paidQuotes[0]!.validUntil });
+      const validUntil = paidQuotes.reduce((earliest, quote) => quote.validUntil < earliest ? quote.validUntil : earliest, paidQuotes[0]!.validUntil);
+      return ok({ mode: "courier", options: paidQuotes.map(quoteToOption), validUntil });
     }
   }
 
   const rates = await deps.provider.getRates({
-    origin: { postalCode: origin.postalCode },
-    destination: { postalCode },
+    ...locations,
     couriers: deps.couriers ?? undefined,
     items: parcel.items.map((item) => ({
       name: item.name,
@@ -310,11 +333,8 @@ export async function requestShippingRates(
     return ok({ mode: "unavailable", reason: "no_coverage" });
   }
   const offered = rates.value
-    // Pickup-only (ADR-014 goal), positive integer price, and bookable with
-    // what checkout actually persists: instant services need destination
-    // coordinates the current delivery model does not store, so offering them
-    // would create a paid-but-unbookable order. They stay excluded until
-    // coordinate capture lands.
+    // Keep instant services outside the approved courier policy even when
+    // the order has a confirmed pin.
     .filter((rate) => rate.availableForPickup && rate.deliveryType !== "now" && Number.isSafeInteger(rate.priceIdr) && rate.priceIdr > 0)
     .sort((a, b) => a.priceIdr - b.priceIdr)
     .slice(0, MAX_SHIPPING_OPTIONS);
@@ -330,6 +350,7 @@ export async function requestShippingRates(
       cartHash,
       destinationHash,
       originId: origin.id,
+      quotedOrigin: locations.origin,
       parcelsDigest: digest,
       courierCompany: rate.courierCompany,
       courierServiceCode: rate.courierServiceCode,

@@ -50,7 +50,12 @@ export function checkoutIntentHash(input: CheckoutIntentShape): string {
         .flatMap(([key, value]) => (typeof value === "string" && value.trim() !== "" ? [[key, value.trim()] as const] : []))
         .sort(([a], [b]) => (a < b ? -1 : 1))
     : null;
-  return sha256Hex(JSON.stringify(["intent-v1", lines, promo, delivery]));
+  const point = (input.delivery as { pin?: { latitude: number; longitude: number } } | null | undefined)?.pin;
+  // Keep the legacy identity for postal orders. A renewed receipt does not
+  // change the identity of a delivery point.
+  return point
+    ? sha256Hex(JSON.stringify(["intent-v1-pin", lines, promo, delivery, [point.latitude, point.longitude]]))
+    : sha256Hex(JSON.stringify(["intent-v1", lines, promo, delivery]));
 }
 
 /** Idempotency-key payload hash: the intent plus who the receipt goes to. */

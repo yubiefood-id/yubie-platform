@@ -16,13 +16,13 @@ export function priceCheckoutLines(lines: ReadonlyArray<{productId:string;sizeId
 
 export async function quoteCheckout(input:{
   lines:Array<{productId:string;sizeId:string;quantity:number}>; city?:string;
-  promoCode?:string; userId?:string|null; customerProof?:CustomerProof;
+  promoCode?:string; userId?:string|null; customerProof?:CustomerProof; verifiedCityCoverage?:boolean;
 },deps:{tx:TransactionManager;clock:Clock}) {
   try {
     const lines=priceCheckoutLines(input.lines);
     return await deps.tx.run("checkout.quote",async repos=>{
       const now=deps.clock.now();
-      const shipping=await repos.shipping?.authorize(input.city??"",now);
+      const shipping=input.verifiedCityCoverage === false ? null : await repos.shipping?.authorize(input.city??"",now);
       const promotion=await authorizeCheckoutPromotion({lines,...(input.userId?{userId:input.userId}:{}),...(input.customerProof?{actor:input.customerProof}:{}),...(input.promoCode?{code:input.promoCode}:{})},repos,now);
       const subtotalAmount=lines.reduce((sum,line)=>sum+line.quantity*line.unitPrice,0);
       const discountAmount=promotion?.quote.discountAmount??0;

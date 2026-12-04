@@ -171,7 +171,7 @@ export class PostgresShipmentRepository {
       for (const claimed of claimedRows) {
         const context = (await tx`SELECT s.id AS shipment_id, s.order_id, s.reference_id, s.dispatch_generation, s.quote_id, s.weight_grams,
             o.checkout_ref, o.customer_name, o.customer_phone, o.delivery_jsonb, o.shipping_jsonb, o.lines_jsonb, o.currency,
-            q.courier_company, q.courier_service_code AS courier_service_code, q.courier_service_code AS courier_type, q.courier_service_name, q.service_type, q.delivery_type,
+            q.courier_company, q.courier_service_code AS courier_service_code, q.courier_service_code AS courier_type, q.courier_service_name, q.service_type, q.delivery_type, q.quoted_origin,
             org.contact_name AS origin_contact_name, org.contact_phone AS origin_contact_phone, org.address AS origin_address, org.postal_code AS origin_postal_code, org.latitude AS origin_latitude, org.longitude AS origin_longitude
           FROM shipments s
           JOIN orders o ON o.id=s.order_id
@@ -324,7 +324,8 @@ export interface DispatchLease {
   courierServiceName: string | null;
   courierType: string | null;
   deliveryType: string | null;
-  origin: { contactName: string; contactPhone: string; address: string; postalCode: string | null } | null;
+  quotedOrigin: unknown;
+  origin: { contactName: string; contactPhone: string; address: string; postalCode: string | null; latitude: number | null; longitude: number | null } | null;
 }
 
 function mapLease(c: Record<string, unknown>): Omit<DispatchLease, "intentId" | "attempts" | "maxAttempts"> {
@@ -349,8 +350,9 @@ function mapLease(c: Record<string, unknown>): Omit<DispatchLease, "intentId" | 
     courierServiceName: c.courier_service_name ? String(c.courier_service_name) : null,
     courierType: c.service_type ? String(c.service_type) : null,
     deliveryType: c.delivery_type ? String(c.delivery_type) : null,
+    quotedOrigin: c.quoted_origin ?? null,
     origin: originPresent
-      ? { contactName: String(c.origin_contact_name), contactPhone: String(c.origin_contact_phone), address: String(c.origin_address), postalCode: c.origin_postal_code ? String(c.origin_postal_code) : null }
+      ? { contactName: String(c.origin_contact_name), contactPhone: String(c.origin_contact_phone), address: String(c.origin_address), postalCode: c.origin_postal_code ? String(c.origin_postal_code) : null, latitude: c.origin_latitude == null ? null : Number(c.origin_latitude), longitude: c.origin_longitude == null ? null : Number(c.origin_longitude) }
       : null,
   };
 }

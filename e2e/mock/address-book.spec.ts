@@ -2,6 +2,10 @@ import {test,expect} from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; }
 test.beforeEach(async({page})=>{await page.addInitScript(()=>sessionStorage.setItem('yubie.promo.dismissed.v1','1'));});
+test.beforeEach(async ({ page }) => {
+ await page.addInitScript(() => sessionStorage.setItem('yubie.promo.dismissed.v1', '1'));
+});
+
 test('account address book keeps manual entry usable without Maps and saves only explicit submission',async({page})=>{
  // Four viewport transitions, a full-page capture and Axe are one visual scenario.
  test.slow();
@@ -45,7 +49,7 @@ test('location permission is requested only after a click and denial keeps the m
  await page.getByRole('button',{name:'Tambah alamat',exact:true}).click();
  expect(await page.evaluate(()=>(window as unknown as {syntheticGeoCalls:number}).syntheticGeoCalls)).toBe(0);
  await page.getByRole('button',{name:'Gunakan lokasi saya',exact:true}).click();
- await expect(page.getByText('Lokasi tidak dapat diakses. Cari alamat atau masukkan secara manual.',{exact:true})).toBeVisible();
+ await expect(page.getByText('Izin lokasi ditolak. Cari alamat atau masukkan secara manual.',{exact:true})).toBeVisible();
  expect(await page.evaluate(()=>(window as unknown as {syntheticGeoCalls:number}).syntheticGeoCalls)).toBe(1);
  await page.getByRole('button',{name:'Masukkan alamat manual',exact:true}).click();await expect(page.getByLabel('Alamat lengkap',{exact:true})).toBeFocused();
  await expect(page.getByRole('button',{name:'Simpan alamat',exact:true})).toBeEnabled();

@@ -6,12 +6,9 @@ import {syntheticCommerceReads} from "./support/synthetic-commerce.js";
 async function fillGuestCheckout(page: Page) {
   await page.getByLabel("Email").fill("browser-test@example.invalid");
   await page.getByLabel("No. WhatsApp").fill("080000000000");
-  // No manual city field anymore: the guest sets the destination through the
-  // address search (stubbed), which fills the address AND the city.
-  const search = page.getByRole("textbox", { name: "Cari alamat pengiriman" });
-  await search.fill("Alamat pengujian");
-  await page.getByRole("option").first().click();
-  await expect(page.getByLabel("Alamat lengkap")).toHaveValue("Alamat pengujian lokal");
+  await page.getByLabel("Alamat lengkap").fill("Alamat pengujian lokal");
+  await page.getByLabel("Kota / Kabupaten").fill("Bogor");
+  await page.getByLabel("Kode pos").fill("16110");
 }
 
 async function openGuestCheckout(page: Page) {
@@ -32,12 +29,6 @@ test.beforeEach(async ({ page,context }) => {
   });
   await context.route("**/api/auth/session", async (route) => {
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, data: { authenticated: false, csrfToken: "0".repeat(64), mapsAvailable: true } }) });
-  });
-  await context.route("**/api/locations/autocomplete", async (route) => {
-    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, data: [{ id: "place-1", label: "Alamat pengujian lokal, Bogor" }] }) });
-  });
-  await context.route("**/api/locations/details", async (route) => {
-    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, data: { label: "Alamat pengujian lokal", latitude: -6.4, longitude: 106.8, address: { province: "Jawa Barat", city: "Bogor", district: "Bogor Tengah", postalCode: "" } } }) });
   });
   await page.route("**/api/purchase-options/**", async (route) => {
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, data: { options: [] } }) });
@@ -73,12 +64,7 @@ test("cart and guest checkout stay first-party and preview-only", async ({ page 
   await expect(page.getByRole("heading", { name: "Keranjang" })).toBeVisible();
   await page.getByRole("link", { name: /Lanjut ke Checkout/ }).click();
 
-  await page.getByLabel("Email").fill("browser-test@example.invalid");
-  await page.getByLabel("No. WhatsApp").fill("080000000000");
-  await page.getByLabel("Alamat lengkap").fill("Alamat pengujian lokal");
-  const search = page.getByRole("textbox", { name: "Cari alamat pengiriman" });
-  await search.fill("Alamat pengujian");
-  await page.getByRole("option").first().click();
+  await fillGuestCheckout(page);
   await page.getByRole("button", { name: /^Bayar/ }).click();
 
   await expect(page.getByText("Mode pembayaran demo sedang aktif.")).toBeVisible();
@@ -86,6 +72,8 @@ test("cart and guest checkout stay first-party and preview-only", async ({ page 
   expect(checkoutBody).not.toHaveProperty("amount");
   expect(checkoutBody).not.toHaveProperty("unitPrice");
   expect(checkoutBody).toHaveProperty("lines");
+  expect(checkoutBody).toHaveProperty("delivery.city", "Bogor");
+  expect(checkoutBody).not.toHaveProperty("delivery.pin");
 });
 
 test("login fails safely when staff has not configured Google locally", async ({ page }) => {
@@ -111,7 +99,7 @@ test("guest bootstrap failure blocks payment, not form entry", async ({ page }) 
   await page.goto("/products");
   await page.getByRole("button",{name:"Tambah",exact:true}).first().click();
   await page.goto("/checkout");
-  await expect(page.getByText("Checkout belum tersedia.",{exact:true})).toBeVisible();
+  await expect(page.getByText("Pembayaran belum tersedia.",{exact:true})).toBeVisible();
   // Typing is never gated on admission (production incident 2026-10-31: a
   // failed session probe froze the whole form on mobile); the pay button
   // carries the gate, and no order may be submitted.
@@ -163,7 +151,7 @@ for (const path of ["/", "/products"]) {
 test("disabled checkout is unavailable rather than a pending payment",async({page})=>{
  await page.route("**/api/checkout",route=>route.fulfill({status:503,json:{ok:false,code:"CHECKOUT_DISABLED"}}));
  await openGuestCheckout(page);await page.getByRole("button",{name:/^Bayar/}).click();
- await expect(page.getByText("Checkout belum tersedia.",{exact:true})).toBeVisible();
+ await expect(page.getByText("Pembayaran belum tersedia.",{exact:true})).toBeVisible();
  await expect(page.getByText("Status pembayaran belum dapat dipastikan.",{exact:true})).toHaveCount(0);
 });
 test("unverified stock cannot be added to a cart",async({page})=>{

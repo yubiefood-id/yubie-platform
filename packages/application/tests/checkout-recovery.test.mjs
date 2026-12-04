@@ -109,3 +109,37 @@ test("DB failure before TX2: session id kept, stock held, a retry is pending and
   assert.equal(retry.error.code, "pending_reconciliation", "a possibly cancelled session link is not handed out");
   assert.equal(deps.provider.created.length, 1);
 });
+
+test("confirmed delivery point controls pending checkout identity and expired proof permits exact replay only", async () => {
+  const deps = makeDeps();
+  const delivery = { address: "Jl. Fixture No. 1", city: "Kota Bandung", postalCode: "40115", phone: "080000000000", pin: { latitude: -6.8, longitude: 107.6 } };
+  const input = { ...INPUT, delivery, idempotencyKey: "verified-point" };
+  const expired = await createFirstPartyCheckout({ ...input, replayOnly: true }, deps);
+  assert.equal(expired.error?.code, "delivery_pin_invalid");
+  assert.equal(deps.provider.created.length, 0);
+  const first = await createFirstPartyCheckout(input, deps);
+  assert.equal(first.ok, true);
+  const replay = await createFirstPartyCheckout({ ...input, replayOnly: true }, deps);
+  assert.deepEqual(replay, first);
+  const wrongKey = await createFirstPartyCheckout({ ...input, idempotencyKey: "other-key", replayOnly: true }, deps);
+  assert.equal(wrongKey.error?.code, "delivery_pin_invalid");
+  const samePoint = await createFirstPartyCheckout({ ...input, idempotencyKey: "same-point" }, deps);
+  assert.equal(samePoint.value?.checkoutToken, first.value.checkoutToken);
+  assert.equal(samePoint.value?.redirectUrl, first.value.redirectUrl);
+  const moved = await createFirstPartyCheckout({ ...input, idempotencyKey: "moved-point",
+    delivery: { ...delivery, pin: { ...delivery.pin, latitude: -6.81 } },
+  }, deps);
+  assert.equal(moved.error?.code, "pending_reconciliation");
+  assert.equal(deps.provider.created.length, 1);
+  assert.equal(activeReserved(deps), 2);
+});
+
+test("manual delivery does not claim a city benefit without destination verification", async () => {
+  const deps = makeDeps();
+  deps.repos.shipping = { authorize: async () => ({ policy: "free_promotional", amount: 0 }) };
+  const delivery = { address: "Jl. Fixture No. 1", city: "Kota Bandung", postalCode: "16911", phone: "080000000000" };
+  const result = await createFirstPartyCheckout({ ...INPUT, delivery, requireApprovedShipping: true, verifiedCityCoverage: false }, deps);
+  assert.equal(result.error?.code, "shipping_unavailable");
+  assert.equal(deps.provider.created.length, 0);
+  assert.equal(activeReserved(deps), 0);
+});

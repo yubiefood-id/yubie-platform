@@ -3,7 +3,9 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    # A review-branch push tests its exact head. Pull requests still test
+    # GitHub's merge commit, and release publication remains main-only.
+    branches: [main, 'review/checkout-recovery-*']
 
 permissions:
   contents: read

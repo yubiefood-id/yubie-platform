@@ -1,4 +1,4 @@
-import { customerAddressSchema } from "./delivery-address.js";
+import { customerAddressSchema, deliveryPinSchema } from "./delivery-address.js";
 import { z } from "zod";
 
 export const newsletterSubmissionSchema = z.object({
@@ -36,6 +36,7 @@ export const checkoutLineSchema = z.object({
 });
 
 export const checkoutDeliverySchema = z.object({
+  pin: deliveryPinSchema.optional(),
   name: z.string().trim().max(80).optional(),
   phone: z.string().trim().min(8).max(24),
   address: z.string().trim().min(8).max(240),

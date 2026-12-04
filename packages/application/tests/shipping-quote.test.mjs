@@ -139,6 +139,37 @@ test("hashes bind cart and routing destination only", () => {
   assert.equal(parcelsDigest(parcelizeCheckout([FLOUR_SACHET], PROFILES).items), parcelsDigest(parcelizeCheckout([FLOUR_SACHET], PROFILES).items));
 });
 
+test("a confirmed point changes the quote destination and is used for coordinate rates", async () => {
+  const quotes = fakeQuotes();
+  const provider = fakeProvider([
+    { courierCompany: "JNE", courierServiceCode: "jne_reg", serviceType: "standard", deliveryType: "scheduled", availableForPickup: true, priceIdr: 20000 },
+    { courierCompany: "Gojek", courierServiceCode: "instant", serviceType: "instant", deliveryType: "now", availableForPickup: true, priceIdr: 10000 },
+  ]);
+  const deps = makeDeps({ provider, quotes });
+  deps.tx.run = async (_operation, work) => work({ shipping: { async authorize() { return null; } }, shippingQuotes: quotes });
+  const delivery = { address: "Jl. A 1", city: "Bandung", pin: { latitude: -6.81, longitude: 107.61 } };
+  const input = { principalKey: "guest:" + "a".repeat(64), lines: [FLOUR_SACHET], delivery };
+  const first = await requestShippingRates(input, deps);
+  assert.equal(first.value.mode, "courier");
+  assert.equal(first.value.options.length, 1);
+  assert.deepEqual(provider.calls[0].origin, { latitude: -6.9, longitude: 107.6 });
+  assert.deepEqual(provider.calls[0].destination, { latitude: -6.81, longitude: 107.61 });
+  const moved = { ...delivery, pin: { ...delivery.pin, latitude: -6.82 } };
+  const stale = await consumeCheckoutShippingQuote({ shippingQuotes: quotes }, {
+    quoteId: first.value.options[0].quoteId, principalKey: input.principalKey,
+    cartHash: shippingCartHash(input.lines), destinationHash: shippingDestinationHash(moved), orderId: "ord_1", now: NOW,
+  });
+  assert.equal(stale, null);
+  const consumed = await consumeCheckoutShippingQuote({ shippingQuotes: quotes }, {
+    quoteId: first.value.options[0].quoteId, principalKey: input.principalKey,
+    cartHash: shippingCartHash(input.lines), destinationHash: shippingDestinationHash(delivery), orderId: "ord_1", now: NOW,
+  });
+  assert.deepEqual(consumed.quotedOrigin, provider.calls[0].origin);
+  const second = await requestShippingRates({ ...input, delivery: moved }, deps);
+  assert.notEqual(first.value.options[0].quoteId, second.value.options[0].quoteId);
+  assert.equal(provider.calls.length, 2);
+});
+
 test("parcelization reports missing profiles instead of guessing weights", () => {
   const complete = parcelizeCheckout([FLOUR_SACHET], PROFILES);
   assert.equal(complete.complete, true);

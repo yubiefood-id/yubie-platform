@@ -24,6 +24,7 @@ import {
 import { b2bLeadSchema, checkoutRequestSchema, googleLoginSchema, newsletterSubmissionSchema, productWaitlistSchema, shippingRatesRequestSchema } from "@yubie/validation";
 import { parseYubieEnvName } from "@yubie/config";
 import { customerRouteEnabled, parseLaunchProfile } from "@yubie/config/launch";
+import type { DeliveryPinInput } from "@yubie/domain";
 import { paymentStatusFromProviderSession } from "@yubie/domain";
 import { parseIpaymuCallbackBody, verifyIpaymuCallback } from "@yubie/integrations";
 import { createDatabase, type Database } from "@yubie/persistence";
@@ -35,7 +36,7 @@ import { createAppContext, type AppContext } from "./composition/create-app.js";
 import { createRequestId } from "./middleware/request-id.js";
 import { logEvent } from "./middleware/log.js";
 import { handleCustomerIdentity } from "./customer-identity.js";
-import { customerBootstrap, currentCustomerProof } from "./customer-security.js";
+import { customerBootstrap, customerCookie, currentCustomerProof, verifyCustomerPin } from "./customer-security.js";
 import { handleCustomerAddresses } from "./customer-addresses.js";
 import { handleCustomerLocations } from "./customer-locations.js";
 import { handleCustomerPromotions } from "./customer-promotions.js";
@@ -158,16 +159,38 @@ function integerField(value: unknown): number | null {
  * reused idempotency key are both 409s with DIFFERENT meanings; a provider
  * outage/ambiguity is retryable 503, never "line unavailable".
  */
+function verifiedCheckoutDelivery<T extends { city: string; pin?: DeliveryPinInput | undefined }>(delivery: T, request: Request, ctx: AppContext, allowExpired = false) {
+  const { pin, ...address } = delivery;
+  if (!pin) return address;
+  const browser = customerCookie(request, "yubie_browser");
+  if (!browser || !verifyCustomerPin(pin, browser, ctx, delivery.city, { allowExpired })) return null;
+  return { ...address, pin: { latitude: pin.latitude, longitude: pin.longitude } };
+}
+
+function verifiedCityCoverage(delivery: { city: string; address: string; postalCode?: string | undefined; pin?: DeliveryPinInput | undefined } | undefined, request: Request, ctx: AppContext): boolean {
+  const browser = customerCookie(request, "yubie_browser");
+  return !!(browser && delivery?.pin && delivery.postalCode &&
+    verifyCustomerPin(delivery.pin, browser, ctx, delivery.city, { postalCode: delivery.postalCode, address: delivery.address }));
+}
+
+function invalidDeliveryPin() {
+  return json({ ok: false, code: "DELIVERY_PIN_INVALID" }, { status: 400 });
+}
+
 function checkoutError(code: string): { status: number; code: string } {
   switch (code) {
     case "shipping_unavailable":
       return { status: 503, code: "SHIPPING_UNAVAILABLE" };
+    case "delivery_pin_invalid":
+      return { status: 400, code: "DELIVERY_PIN_INVALID" };
     case "shipping_quote_stale":
       return { status: 409, code: "SHIPPING_QUOTE_STALE" };
     case "checkout_safety_hold":
       return { status: 503, code: "CHECKOUT_SAFETY_HOLD" };
     case "unauthorized":
       return { status: 401, code: "CHECKOUT_SESSION_REQUIRED" };
+    case "payment_create_refused":
+      return { status: 400, code: "PAYMENT_CREATE_REFUSED" };
     case "validation":
       return { status: 400, code: "INVALID_REQUEST" };
     case "forbidden":
@@ -213,7 +236,7 @@ async function routeRequest(request: Request, requestId: string): Promise<Respon
   if (identityResponse) return identityResponse;
   const addressResponse = await handleCustomerAddresses(request, ctx);
   if (addressResponse) return addressResponse;
-  const locationResponse = await handleCustomerLocations(request, ctx);
+  const locationResponse = await handleCustomerLocations(request, ctx, requestId);
   if (locationResponse) return locationResponse;
   const promotionResponse = await handleCustomerPromotions(request, ctx);
   if (promotionResponse) return promotionResponse;
@@ -330,7 +353,9 @@ async function routeRequest(request: Request, requestId: string): Promise<Respon
     const guest=guestCheckoutToken(request);
     const principal=checkoutPrincipalKey({userId:user.value?.id??null,guestToken:guest.token});
     if(!principal)return json({ok:false,code:"INVALID_REQUEST"},{status:400,headers:{"cache-control":"no-store"}});
-    const result=await requestShippingRates({principalKey:principal,lines:parsed.data.lines,delivery:parsed.data.delivery},{
+    const delivery = verifiedCheckoutDelivery(parsed.data.delivery, request, ctx);
+    if (!delivery) return invalidDeliveryPin();
+    const result=await requestShippingRates({principalKey:principal,lines:parsed.data.lines,delivery,verifiedCityCoverage:verifiedCityCoverage(parsed.data.delivery,request,ctx)},{
       provider:ctx.shippingProvider,tx:ctx.tx,
       couriers:(process.env.BITESHIP_COURIERS??"").trim()||null,
       ...(ctx.shippingQuotes?{quotes:ctx.shippingQuotes}:{}),
@@ -346,21 +371,23 @@ async function routeRequest(request: Request, requestId: string): Promise<Respon
     if(!parsed.success)return json({ok:false,code:"INVALID_REQUEST"},{status:400,headers:{"cache-control":"no-store"}});
     const user=await resolveSession(readSessionToken(request),{sessions:ctx.authSessions,users:ctx.users,tokens:ctx.tokens,clock:ctx.clock});
     if(!user.ok)return json({ok:false,code:"CUSTOMER_STORAGE_UNAVAILABLE"},{status:503,headers:{"cache-control":"no-store"}});
+    const delivery = parsed.data.delivery && verifiedCheckoutDelivery(parsed.data.delivery, request, ctx);
+    if (delivery === null) return invalidDeliveryPin();
     const proof=parsed.data.promoCode&&user.value?await currentCustomerProof(request,ctx):undefined;
-    const result=await quoteCheckout({lines:parsed.data.lines,...(parsed.data.delivery?{city:parsed.data.delivery.city}:{}),...(parsed.data.promoCode?{promoCode:parsed.data.promoCode}:{}),userId:user.value?.id??null,...(proof?{customerProof:proof}:{})},{tx:ctx.tx,clock:ctx.clock});
+    const result=await quoteCheckout({lines:parsed.data.lines,verifiedCityCoverage:verifiedCityCoverage(parsed.data.delivery,request,ctx),...(parsed.data.delivery?{city:parsed.data.delivery.city}:{}),...(parsed.data.promoCode?{promoCode:parsed.data.promoCode}:{}),userId:user.value?.id??null,...(proof?{customerProof:proof}:{})},{tx:ctx.tx,clock:ctx.clock});
     if(!result.ok){const mapping=checkoutError(result.error.code);return json({ok:false,code:mapping.code},{status:mapping.status,headers:{"cache-control":"no-store"}});}
     // Issue #73 P0-C: when this destination is free-covered AND the owner has
     // armed the subsidy lever, mint (or reuse) a subsidized server quote so a
     // paid order auto-books a real courier after packing. Outside every
     // transaction; failures degrade to plain free — the quote answer above is
     // already authoritative and never blocked by this side effect.
-    if(result.value.shippingAvailable&&result.value.shippingAmount===0&&parsed.data.delivery){
+    if(result.value.shippingAvailable&&result.value.shippingAmount===0&&delivery){
       const subsidyMax=Number(process.env.SHIPPING_FREE_SUBSIDY_MAX_IDR??"0");
       if(ctx.shippingExecutionMode!=="disabled"&&ctx.shippingProvider&&ctx.shippingQuotes&&ctx.shippingCatalog&&Number.isSafeInteger(subsidyMax)&&subsidyMax>0){
         const guestMint=guestCheckoutToken(request);
         const mintPrincipal=checkoutPrincipalKey({userId:user.value?.id??null,guestToken:guestMint.token});
-        if(mintPrincipal&&parsed.data.delivery.address.trim()&&parsed.data.delivery.postalCode?.trim()){
-          await requestShippingRates({principalKey:mintPrincipal,lines:parsed.data.lines,delivery:parsed.data.delivery,subsidizedFree:{maxSubsidyIdr:subsidyMax}},{
+        if(mintPrincipal && delivery.address.trim() && (("pin" in delivery && delivery.pin) || delivery.postalCode?.trim())){
+          await requestShippingRates({principalKey:mintPrincipal,lines:parsed.data.lines,delivery,subsidizedFree:{maxSubsidyIdr:subsidyMax}},{
             provider:ctx.shippingProvider,tx:ctx.tx,couriers:(process.env.BITESHIP_COURIERS??"").trim()||null,quotes:ctx.shippingQuotes,origins:ctx.shippingCatalog,profiles:ctx.shippingCatalog,clock:ctx.clock,ids:ctx.ids,
           }).catch(()=>{/* Subsidy minting is best-effort; plain free stays correct. */});
         }
@@ -476,12 +503,20 @@ async function routeRequest(request: Request, requestId: string): Promise<Respon
       if (!principal) return json({ ok: false, code: "INVALID_REQUEST" }, { status: 400 });
       const cookieHeaders: Record<string, string> = guestCookie ? { "set-cookie": guestCookie } : {};
       const customerProof = parsed.data.promoCode && sessionUser.value ? await currentCustomerProof(request, ctx) : undefined;
+      const verifiedDelivery = parsed.data.delivery && verifiedCheckoutDelivery(parsed.data.delivery, request, ctx);
+      const replayOnly = verifiedDelivery === null;
+      const delivery = replayOnly && parsed.data.delivery
+        ? verifiedCheckoutDelivery(parsed.data.delivery, request, ctx, true)
+        : verifiedDelivery;
+      if (delivery === null) return invalidDeliveryPin();
       const result = await createFirstPartyCheckout({
+        replayOnly,
+        verifiedCityCoverage: verifiedCityCoverage(parsed.data.delivery, request, ctx),
         lines: parsed.data.lines,
         customerEmail: parsed.data.customerEmail,
         requestId,
         ...(parsed.data.customerName ? { customerName: parsed.data.customerName } : {}),
-        ...(parsed.data.delivery ? { delivery: parsed.data.delivery } : {}),
+        ...(delivery ? { delivery } : {}),
         userId: sessionUser.value?.id ?? null,
         successReturnUrl: `${appOrigin}/checkout/success`,
         cancelReturnUrl: `${appOrigin}/checkout/cancel`,
@@ -497,7 +532,10 @@ async function routeRequest(request: Request, requestId: string): Promise<Respon
         ...(guest.existing ? { possessedGuestPrincipal: checkoutPrincipalKey({ guestToken: guest.token })! } : {}),
       }, { tx: ctx.tx, provider: ctx.paymentProvider, clock: ctx.clock, ids: ctx.ids });
       if (!result.ok) {
-        logEvent("api.checkout_failed", { requestId, errorCode: result.error.code });
+        const providerStatus = result.error.providerHttpStatus;
+        logEvent("api.checkout_failed", { requestId, errorCode: result.error.code,
+          ...(typeof providerStatus === "number" && Number.isInteger(providerStatus) && providerStatus >= 100 && providerStatus <= 599 ? { providerStatus } : {}),
+        });
         const mapping = checkoutError(result.error.code);
         return json({ ok: false, code: mapping.code }, { status: mapping.status, headers: cookieHeaders });
       }
