@@ -34,7 +34,7 @@ export async function saveCustomerAddress(input: { actor: CustomerProof; id?: st
     if (!previous && owned.length >= 20) return fail("validation");
     const { pin, ...details } = normalized;
     if (pin && !await deps.verifyPin?.(pin)) return fail("validation");
-    const unchangedPin = pin && previous?.pin && pin.latitude === previous.pin.latitude && pin.longitude === previous.pin.longitude && pin.source === previous.pin.source;
+    const unchangedPin = pin && previous?.pin && Date.parse(previous.pin.expiresAt) > Date.parse(now) && pin.latitude === previous.pin.latitude && pin.longitude === previous.pin.longitude && pin.source === previous.pin.source;
     const address: CustomerAddress = {
       id: previous?.id ?? "adr_" + deps.ids.nextId(), userId: owner, address: details,
       pin: (input.address.pin === undefined || unchangedPin) && previous ? previous.pin : pin ? { latitude: pin.latitude, longitude: pin.longitude, source: pin.source, confirmed: true, ...(pin.accuracyMeters === undefined ? {} : { accuracyMeters: pin.accuracyMeters }), confirmedAt: now, expiresAt: new Date(Date.parse(now) + 30 * 86400_000).toISOString() } : null,
