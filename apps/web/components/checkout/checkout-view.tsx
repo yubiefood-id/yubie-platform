@@ -36,9 +36,10 @@ interface CheckoutFormState {
   address: string;
   city: string;
   postalCode: string;
+  notes: string;
 }
 
-const EMPTY_FORM: CheckoutFormState = { email: "", name: "", phone: "", address: "", city: "", postalCode: "" };
+const EMPTY_FORM: CheckoutFormState = { email: "", name: "", phone: "", address: "", city: "", postalCode: "", notes: "" };
 
 /** Saved account address (subset) powering the checkout picker: the account
  *  side owns CRUD and the exactly-one-default invariant; checkout only reads. */
@@ -46,7 +47,14 @@ interface SavedAddress {
   id: string;
   isDefault: boolean;
   pin: OrderDeliveryPoint | null;
-  address: { recipientName: string; recipientPhone: string; fullAddress: string; city: string; postalCode: string };
+  address: { recipientName: string; recipientPhone: string; fullAddress: string; city: string; postalCode: string; building: string; rt: string; rw: string; notes: string };
+}
+
+const DELIVERY_NOTES_LIMIT = 240;
+
+function savedDeliveryNotes(address: SavedAddress["address"]): string {
+  const rtRw = [address.rt ? `RT ${address.rt}` : "", address.rw ? `RW ${address.rw}` : ""].filter(Boolean).join(" / ");
+  return [address.building, rtRw, address.notes].filter(Boolean).join("; ");
 }
 
 /**
@@ -99,6 +107,7 @@ export function CheckoutView() {
     address: form.address.trim(),
     city: checkoutCity,
     ...(form.postalCode.trim() ? { postalCode: form.postalCode.trim() } : {}),
+    ...(form.notes.trim() ? { notes: form.notes.trim() } : {}),
     ...(pin ? { pin } : {}),
   };
   const requestBody = JSON.stringify({
@@ -108,7 +117,8 @@ export function CheckoutView() {
     delivery,
     ...(promoCode ? { promoCode } : {}),
   });
-  const formValid = form.email.includes("@") && delivery.phone.length >= 8 && delivery.address.length >= 8 && checkoutCity.length >= 2;
+  const notesTooLong = form.notes.trim().length > DELIVERY_NOTES_LIMIT;
+  const formValid = !notesTooLong && form.email.includes("@") && delivery.phone.length >= 8 && delivery.address.length >= 8 && checkoutCity.length >= 2;
   const quoteKey = JSON.stringify([quoteRevision, requestBody]);
   const quote = quotation?.body === quoteKey ? quotation.value : null;
   const quoteError = quotation?.body === quoteKey ? quotation.error : null;
@@ -188,6 +198,8 @@ export function CheckoutView() {
       address: reconfirmingSaved ? current.address : selection.label.trim().length <= 240 ? selection.label.trim() : "",
       city: canonicalCity(selection.address?.city) ?? (reconfirmingSaved ? current.city : ""),
       postalCode: selection.address?.postalCode?.trim() || (reconfirmingSaved ? current.postalCode : ""),
+      // Never carry saved building instructions into a different confirmed destination.
+      notes: !reconfirmingSaved && selectedAddressId ? "" : current.notes,
     }));
   };
   /** Explicit saved-address pick: fills the delivery fields from one account record — the customer's one-tap full
@@ -198,7 +210,8 @@ export function CheckoutView() {
       phone:row.address.recipientPhone?.trim()||form.phone,
       address:row.address.fullAddress?.trim()||form.address,
       city:canonicalCity(row.address.city)??form.city,
-      postalCode:row.address.postalCode?.trim()||form.postalCode}));
+      postalCode:row.address.postalCode?.trim()||form.postalCode,
+      notes:savedDeliveryNotes(row.address)}));
     setPinConfirmation(null);
     setPinExpired(false);
     setQuoteRevision(value => value + 1);
@@ -232,7 +245,7 @@ export function CheckoutView() {
           Math.abs(point.latitude) <= 90 && Math.abs(point.longitude) <= 180
           ? { latitude: point.latitude, longitude: point.longitude } : null;
         return {id:record.id,isDefault:record.isDefault===true,pin,
-          address:{recipientName:text(address.recipientName),recipientPhone:text(address.recipientPhone),fullAddress:text(address.fullAddress),city:text(address.city),postalCode:text(address.postalCode)}};
+          address:{recipientName:text(address.recipientName),recipientPhone:text(address.recipientPhone),fullAddress:text(address.fullAddress),city:text(address.city),postalCode:text(address.postalCode),building:text(address.building),rt:text(address.rt),rw:text(address.rw),notes:text(address.notes)}};
       }).filter((row):row is SavedAddress=>row!==null);
       if(!active||rows.length===0)return;
       setSavedAddresses(rows);
@@ -243,7 +256,8 @@ export function CheckoutView() {
         ...(form.phone.trim()===""&&preferred.address.recipientPhone?{phone:preferred.address.recipientPhone}:{}),
         ...(form.address.trim()===""&&preferred.address.fullAddress?{address:preferred.address.fullAddress}:{}),
         ...(form.city.trim()===""&&preferred.address.city?{city:canonicalCity(preferred.address.city)??preferred.address.city}:{}),
-        ...(form.postalCode.trim()===""&&preferred.address.postalCode?{postalCode:preferred.address.postalCode}:{})}));
+        ...(form.postalCode.trim()===""&&preferred.address.postalCode?{postalCode:preferred.address.postalCode}:{}),
+        ...(form.notes.trim()===""&&form.address.trim()===""&&form.city.trim()===""&&form.postalCode.trim()===""?{notes:savedDeliveryNotes(preferred.address)}:{})}));
       setSelectedAddressId(preferred.id);
     })();
     return()=>{active=false;};
@@ -406,7 +420,7 @@ export function CheckoutView() {
   const busy = phase === "creating" || phase === "redirecting";
   const coveredCityMatch = coveredCities.find((city) => city.toLowerCase() === form.city.trim().toLowerCase()) ?? null;
   const editDestination = (field: "address" | "city" | "postalCode", value: string) => {
-    setForm(current => ({ ...current, [field]: value }));
+    setForm(current => ({ ...current, [field]: value, ...(selectedAddressId !== null && current[field] !== value ? { notes: "" } : {}) }));
     setSelectedAddressId(null);
     setPinConfirmation(null);
     setPinExpired(false);
@@ -461,6 +475,8 @@ export function CheckoutView() {
               <summary>Detail tambahan</summary>
               <label>Nama penerima<input value={form.name} onChange={event => setForm({ ...form, name: event.target.value })} autoComplete="name" maxLength={80} /></label>
             </details>
+            <label className="wide"><span id="checkout-delivery-notes-label">Catatan pengiriman (opsional)</span><textarea id="checkout-delivery-notes" aria-labelledby="checkout-delivery-notes-label" rows={2} maxLength={DELIVERY_NOTES_LIMIT} value={form.notes} onChange={event => setForm(current => ({ ...current, notes: event.target.value }))} aria-invalid={notesTooLong} aria-describedby="checkout-delivery-notes-hint" /></label>
+            <small id="checkout-delivery-notes-hint" className="checkout-note wide">{notesTooLong ? "Catatan alamat tersimpan melebihi 240 karakter. Ringkas catatan sebelum melanjutkan." : "Rumah, gedung, unit, RT/RW, atau petunjuk kurir. Catatan alamat tersimpan dikosongkan jika tujuan diubah; periksa kembali petunjuk kurir."}</small>
             <label className="wide">Alamat lengkap<textarea id="checkout-address" rows={3} maxLength={240} value={form.address} onChange={event => editDestination("address", event.target.value)} autoComplete="street-address" required /></label>
             <label>Kode pos<input value={form.postalCode} maxLength={12} onChange={event => editDestination("postalCode", event.target.value)} inputMode="numeric" autoComplete="postal-code" /></label>
             <label>Kota / Kabupaten<input list="checkout-covered-cities" value={form.city} onChange={event => editDestination("city", event.target.value)} onBlur={() => setForm(current => ({ ...current, city: canonicalCity(current.city) ?? "" }))} autoComplete="address-level2" maxLength={80} required /></label>

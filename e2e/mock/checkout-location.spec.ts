@@ -153,3 +153,52 @@ test("a late pin confirmation cannot overwrite a manually edited address", async
   await expect(page.getByLabel("Alamat lengkap")).toHaveValue("Jl. Manual No. 99");
   await expect(page.getByText(/Titik pengiriman sudah dikonfirmasi/)).toHaveCount(0);
 });
+
+for (const ratesAvailable of [true, false]) {
+  test(`manual postal checkout without Maps: ${ratesAvailable ? "authoritative courier quote" : "unavailable courier blocks payment"}`, async ({ page }) => {
+    await page.route("**/api/auth/session", route => route.fulfill({ json: { ok: true, data: { authenticated: false, mapsAvailable: false } } }));
+    await page.route("**/api/checkout/quote", route => route.fulfill({ json: { ok: true, data: {
+      subtotalAmount: 9000, discountAmount: 0, shippingAmount: null, totalAmount: null, stockAvailable: true, shippingAvailable: false,
+    } } }));
+    await page.route("**/api/shipping/rates", route => {
+      expect(route.request().postDataJSON().delivery).toMatchObject({ address: "Jl. Manual No. 9", city: "Kota Bandung", postalCode: "40115" });
+      expect(route.request().postDataJSON().delivery).not.toHaveProperty("pin");
+      return route.fulfill({ json: { ok: true, data: { shipping: ratesAvailable
+        ? { mode: "courier", options: [{ quoteId: "postal-quote", courierCompany: "JNE", courierServiceCode: "REG", courierServiceName: "Reguler", totalShippingIdr: 12000 }], validUntil: new Date(Date.now() + 600000).toISOString() }
+        : { mode: "unavailable", options: [] },
+      } } });
+    });
+    let submissions = 0;
+    await page.route("**/api/checkout", route => {
+      submissions++;
+      return route.fulfill({ status: 400, json: { ok: false, code: "PAYMENT_CREATE_REFUSED" } });
+    });
+    await page.goto("/products");
+    await page.getByRole("button", { name: "Tambah", exact: true }).first().click();
+    await page.goto("/checkout");
+    await page.getByLabel("Email").fill("postal@example.invalid");
+    await page.getByLabel("No. WhatsApp").fill("080000000000");
+    await page.getByLabel("Alamat lengkap").fill("Jl. Manual No. 9");
+    await page.getByLabel("Kota / Kabupaten").fill("Kota Bandung");
+    const ratesResponse = page.waitForResponse("**/api/shipping/rates");
+    await page.getByLabel("Kode pos").fill("40115");
+    await ratesResponse;
+    const submit = page.locator("form.checkout-form button[type=submit]");
+    if (ratesAvailable) {
+      await expect(page.getByRole("radio", { name: /Reguler/ })).toBeChecked();
+      await expect(submit).toBeEnabled();
+      const request = page.waitForRequest(req => req.url().endsWith("/api/checkout") && req.method() === "POST");
+      await submit.click();
+      const body = (await request).postDataJSON();
+      expect(body.shippingQuoteId).toBe("postal-quote");
+      expect(body.delivery).toMatchObject({ address: "Jl. Manual No. 9", city: "Kota Bandung", postalCode: "40115" });
+      expect(body.delivery).not.toHaveProperty("pin");
+      await expect.poll(() => submissions).toBe(1);
+    } else {
+      await expect(page.getByText("Belum ada layanan kurir untuk alamat ini.")).toBeVisible();
+      await expect(submit).toBeDisabled();
+      await page.locator("form.checkout-form").evaluate(form => (form as HTMLFormElement).requestSubmit());
+      expect(submissions).toBe(0);
+    }
+  });
+}
