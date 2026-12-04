@@ -119,8 +119,8 @@ test("paid courier order packs, books exactly once, and provider events drive se
     const booking = JSON.parse(calls.find(({ url, init }) => url.endsWith("/v1/orders") && init.method === "POST").init.body);
     assert.equal(String(booking.origin_postal_code), "45363");
     assert.equal(String(booking.destination_postal_code), "40115");
-    assert.equal(booking.origin_latitude, undefined);
-    assert.equal(booking.destination_latitude, undefined);
+    assert.equal(booking.origin_coordinate, undefined);
+    assert.equal(booking.destination_coordinate, undefined);
     const booked = await db.client`SELECT status,provider_order_id,waybill_id,courier_company,actual_amount_idr FROM shipments`;
     assert.equal(booked[0].status, "booked");
     assert.equal(booked[0].provider_order_id, "bs_order_1");
@@ -174,6 +174,9 @@ test("ambiguous booking outcomes freeze for reconciliation and never double-book
   const originalFetch = globalThis.fetch;
   try {
     await seedCourierOrder(db, "ord_ship_2");
+    await db.client`UPDATE shipping_quotes SET quoted_origin='{"latitude":-6.8,"longitude":107.6}'::jsonb`;
+    await db.client`UPDATE shipping_origins SET latitude=-6.9, longitude=107.7`;
+    await db.client`UPDATE orders SET delivery_jsonb=delivery_jsonb || '{"pin":{"latitude":-6.81,"longitude":107.61}}'::jsonb WHERE id='ord_ship_2'`;
     const ops = new persistence.PostgresOperations(db, { writesEnabled: true, checkoutAdmission: "enabled", environment: "test" });
     const shipments = new persistence.PostgresShipmentRepository(db);
     await shipments.ensureForPaidOrder({ orderId: "ord_ship_2", checkoutRef: "ref_ord_ship_2", shipping: { policy: "courier", amount: 20000, quoteId: "sq_ord_ship_2" }, currency: "IDR" }, new Date().toISOString());
@@ -190,9 +193,11 @@ test("ambiguous booking outcomes freeze for reconciliation and never double-book
     // Later retry with the SAME reference conflicts at the provider; the
     // recovery path verifies via getOrder and records the existing booking.
     let booked = 0;
+    let booking;
     globalThis.fetch = async (url, init) => {
       if (url.endsWith("/v1/orders") && init?.method === "POST") {
         booked += 1;
+        booking = JSON.parse(init.body);
         if (booked === 1) {
           return { ok: false, status: 400, json: async () => ({ success: false, error: { code: "40002060", message: "Reference id has already been used", details: { order_id: "bs_order_existing", waybill_id: "WYB-EXISTING", reference_id: "ybshp-ref_ord_ship_2-p0-g1" } } }) };
         }
@@ -211,6 +216,10 @@ test("ambiguous booking outcomes freeze for reconciliation and never double-book
     assert.equal(recovered[0].waybill_id, "WYB-EXISTING");
     assert.equal(recovered[0].actual_amount_idr, 21000);
     assert.equal(booked, 1, "conflict recovered without a second accepted create");
+    assert.deepEqual(booking.origin_coordinate, { latitude: -6.8, longitude: 107.6 });
+    assert.deepEqual(booking.destination_coordinate, { latitude: -6.81, longitude: 107.61 });
+    assert.equal(booking.origin_postal_code, undefined);
+    assert.equal(booking.destination_postal_code, undefined);
   } finally {
     globalThis.fetch = originalFetch;
     restoreEnv();

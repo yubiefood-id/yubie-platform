@@ -19,9 +19,9 @@ function pinAddress(address: string): string {
   return createHmac("sha256", customerKey()).update("delivery-pin-address:" + normalized).digest("hex");
 }
 /** Short-lived receipt of the provider-confirmed location and address label. */
-export function issueCustomerPinToken(point: { latitude: number; longitude: number; label?: string; address?: { city?: string; postalCode?: string } }, browser: string, ctx: AppContext): string {
+export function issueCustomerPinToken(point: { latitude: number; longitude: number; label?: string; streetLevel?: true; address?: { city?: string; postalCode?: string } }, browser: string, ctx: AppContext): string {
   const issued = Date.parse(ctx.clock.now());
-  const payload = Buffer.from(JSON.stringify({ latitude: point.latitude, longitude: point.longitude, countryCode: "ID", city: point.address?.city?.trim().toLowerCase() ?? null, postalCode: point.address?.postalCode?.trim() || null, addressProof: point.label?.trim() ? pinAddress(point.label) : null, browser: pinBrowser(browser), issued, expires: issued + DELIVERY_PIN_PROOF_TTL_MS })).toString("base64url");
+  const payload = Buffer.from(JSON.stringify({ latitude: point.latitude, longitude: point.longitude, countryCode: "ID", city: point.address?.city?.trim().toLowerCase() ?? null, postalCode: point.address?.postalCode?.trim() || null, addressProof: point.streetLevel && point.label?.trim() ? pinAddress(point.label) : null, browser: pinBrowser(browser), issued, expires: issued + DELIVERY_PIN_PROOF_TTL_MS })).toString("base64url");
   return payload + "." + pinSignature(payload);
 }
 export function verifyCustomerPin(pin: DeliveryPinInput, browser: string, ctx: AppContext, city?: string, options: { allowExpired?: boolean; postalCode?: string; address?: string } = {}): boolean {

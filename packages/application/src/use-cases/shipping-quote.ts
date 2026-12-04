@@ -307,7 +307,8 @@ export async function requestShippingRates(
     const reusable = await deps.quotes.listUsable({ principalKey: input.principalKey, cartHash, destinationHash, now });
     const paidQuotes = reusable.ok ? reusable.value.filter((quote) => quote.subsidyAmountIdr === 0) : [];
     if (paidQuotes.length > 0) {
-      return ok({ mode: "courier", options: paidQuotes.map(quoteToOption), validUntil: paidQuotes[0]!.validUntil });
+      const validUntil = paidQuotes.reduce((earliest, quote) => quote.validUntil < earliest ? quote.validUntil : earliest, paidQuotes[0]!.validUntil);
+      return ok({ mode: "courier", options: paidQuotes.map(quoteToOption), validUntil });
     }
   }
 

@@ -55,3 +55,19 @@ test('places details also expose structured parts from the New API component sha
  assert.equal(result.address.province,'Jawa Barat');
  assert.equal(result.address.postalCode,'16436');
 });
+
+test("reverse geocoding prefers a precise street result and keeps locality results as previews", async () => {
+  const country = { types: ["country"], short_name: "ID" };
+  const locality = { formatted_address: "Kabupaten Bogor", types: ["locality"], geometry: { location_type: "APPROXIMATE" }, address_components: [country] };
+  const street = { formatted_address: "Jl. Contoh No. 1", types: ["street_address"], geometry: { location_type: "ROOFTOP" }, address_components: [country] };
+  const results = [locality, { ...street, partial_match: true }];
+  const provider = new integrations.GoogleDeliveryLocationProvider({ apiKey: "synthetic", fetchFn: async () => Response.json({ status: "OK", results }) });
+  const input = { latitude: -6.48, longitude: 106.85 };
+  const approximate = await provider.reverse(input);
+  assert.equal(approximate.label, locality.formatted_address);
+  assert.equal(approximate.streetLevel, undefined);
+  results.push(street);
+  const precise = await provider.reverse(input);
+  assert.equal(precise.label, street.formatted_address);
+  assert.equal(precise.streetLevel, true);
+});

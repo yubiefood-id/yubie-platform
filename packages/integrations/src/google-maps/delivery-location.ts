@@ -83,14 +83,24 @@ export class GoogleDeliveryLocationProvider implements DeliveryLocationProvider 
     const data = await this.request("https://maps.googleapis.com/maps/api/geocode/json?" + query, {});
     if (data.status === "ZERO_RESULTS") return null;
     if (data.status !== "OK" || !Array.isArray(data.results)) throw new Error("LOCATION_PROVIDER_UNAVAILABLE");
+    let fallback: DeliveryLocationSelection | null = null;
     for (const value of data.results.slice(0, 5)) {
       const result = object(value); if (!result || !Array.isArray(result.address_components)) continue;
       const country = result.address_components.some(v => { const c = object(v); return Array.isArray(c?.types) && c.types.includes("country") && c.short_name === "ID"; });
       if (country && label(result.formatted_address)) {
         const address = parseAddressComponents(result.address_components);
-        return { latitude: input.latitude, longitude: input.longitude, label: result.formatted_address, countryCode: "ID", ...(placeId(result.place_id) ? { placeId: result.place_id } : {}), ...(address ? { address } : {}) };
+        const selection: DeliveryLocationSelection = {
+          latitude: input.latitude, longitude: input.longitude, label: result.formatted_address, countryCode: "ID",
+          ...(placeId(result.place_id) ? { placeId: result.place_id } : {}),
+          ...(address ? { address } : {}),
+        };
+        const types = Array.isArray(result.types) ? result.types : [];
+        const streetLevel = result.partial_match !== true && object(result.geometry)?.location_type === "ROOFTOP" &&
+          (types.includes("street_address") || types.includes("premise") || types.includes("subpremise"));
+        if (streetLevel) return { ...selection, streetLevel: true };
+        fallback ??= selection;
       }
     }
-    return null;
+    return fallback;
   }
 }

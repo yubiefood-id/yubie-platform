@@ -15,6 +15,8 @@ export interface DeliveryLocationAddress {
 export interface DeliveryLocationSelection {
   label: string; latitude: number; longitude: number; countryCode: "ID"; placeId?: string;
   address?: DeliveryLocationAddress;
+  /** A precise address result, as opposed to a locality or postal region. */
+  streetLevel?: true;
 }
 export interface DeliveryLocationProvider {
   autocomplete(input: { query: string; sessionToken: string }): Promise<DeliveryLocationSuggestion[]>;

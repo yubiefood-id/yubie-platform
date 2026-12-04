@@ -116,7 +116,7 @@ test("an expired coordinate quote disables payment until the customer chooses ma
     } } });
   });
   await page.route("**/api/shipping/rates", route => route.fulfill({ json: { ok: true, data: { shipping: {
-    mode: "courier", options: [{ quoteId: "manual-quote", courierCompany: "JNE", courierServiceCode: "REG", courierServiceName: "Reguler", totalShippingIdr: 12000 }],
+    mode: "courier", validUntil: new Date(Date.now() + 600_000).toISOString(), options: [{ quoteId: "manual-quote", courierCompany: "JNE", courierServiceCode: "REG", courierServiceName: "Reguler", totalShippingIdr: 12000 }],
   } } } }));
   await page.clock.install();
   await page.goto("/products");
@@ -138,4 +138,7 @@ test("an expired coordinate quote disables payment until the customer chooses ma
   await page.getByRole("button", { name: "Masukkan alamat manual" }).click();
   await expect(pay).toBeEnabled();
   await expect(pay).toContainText(/21[.\s]?000/);
+  await page.clock.fastForward(600_001);
+  await expect(page.getByText("Opsi pengiriman kedaluwarsa. Periksa kembali ongkir.")).toBeVisible();
+  await expect(pay).toBeDisabled();
 });

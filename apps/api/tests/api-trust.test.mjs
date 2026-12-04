@@ -271,7 +271,7 @@ test("checkout quote and submit only grant city coverage for the verified street
     const point = { latitude: -6.81, longitude: 107.61 };
     const address = { city: "Kota Bandung", postalCode: "40115" };
     const label = "Jl. Fixture No. 1";
-    const validationToken = issueCustomerPinToken({ ...point, address, label }, browser, context);
+    const validationToken = issueCustomerPinToken({ ...point, address, label, streetLevel: true }, browser, context);
     const pin = { ...point, source: "map", confirmed: true, validationToken };
     const delivery = { ...address, address: label, phone: "080000000000" };
     const headers = { "x-api-proxy-token": "proxy-fixture", cookie: "yubie_browser=" + browser, "idempotency-key": "city-coverage-fixture" };

@@ -114,7 +114,7 @@ test("a changed address immediately drops the previous courier option", async ({
   await page.route("**/api/shipping/rates", route => {
     const address = route.request().postDataJSON().delivery.address;
     const options = address === "Jl. Courier No. 9" ? [{ quoteId: "quote-first", courierCompany: "JNE", courierServiceCode: "REG", courierServiceName: "Reguler", totalShippingIdr: 12000 }] : [];
-    return route.fulfill({ json: { ok: true, data: { shipping: { mode: options.length ? "courier" : "unavailable", options } } } });
+    return route.fulfill({ json: { ok: true, data: { shipping: { mode: options.length ? "courier" : "unavailable", options, validUntil: new Date(Date.now() + 600_000).toISOString() } } } });
   });
   await page.goto("/products");
   await page.getByRole("button", { name: "Tambah", exact: true }).first().click();

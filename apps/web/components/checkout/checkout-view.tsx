@@ -22,8 +22,11 @@ interface CourierRates {
   key: string;
   options: DeliveryOption[];
   note: string | null;
+  expiresAt?: number;
+  expired?: true;
 }
 
+const RATE_EXPIRED = "Opsi pengiriman kedaluwarsa. Periksa kembali ongkir.";
 const PIN_RECONFIRM = "Konfirmasi ulang titik pengiriman atau lanjutkan dengan alamat manual.";
 
 interface CheckoutFormState {
@@ -280,6 +283,22 @@ export function CheckoutView() {
   const ratesKey = needsCourier && (delivery.postalCode || pin) ? JSON.stringify([quoteRevision, ratesBody]) : null;
   const currentRates = ratesKey !== null && rates?.key === ratesKey ? rates : null;
   const deliveryOptions = currentRates?.options ?? [];
+  const rateDeadline = currentRates?.expiresAt;
+  useEffect(() => {
+    if (rateDeadline === undefined) return;
+    const expire = () => {
+      if (Date.now() < rateDeadline) return;
+      setRates(current => current?.key === ratesKey && current?.expiresAt === rateDeadline
+        ? { key: current.key, options: [], note: RATE_EXPIRED, expired: true }
+        : current);
+    };
+    const timer = setTimeout(expire, Math.max(0, rateDeadline - Date.now()));
+    document.addEventListener("visibilitychange", expire);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", expire);
+    };
+  }, [ratesKey, rateDeadline]);
   const deliveryNote = needsCourier && !ratesKey ? "Masukkan kode pos untuk menghitung ongkir." : currentRates?.note;
   useEffect(() => {
     if (!ratesKey) return;
@@ -291,8 +310,13 @@ export function CheckoutView() {
         const result = await response.json();
         if (abort.signal.aborted) return;
         if (response.ok && result.ok && result.data?.shipping?.mode === "courier" && Array.isArray(result.data.shipping.options)) {
+          const expiresAt = Date.parse(result.data.shipping.validUntil);
+          if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+            setRates({ key: ratesKey, options: [], note: RATE_EXPIRED, expired: true });
+            return;
+          }
           const options: DeliveryOption[] = result.data.shipping.options;
-          setRates({ key: ratesKey, options, note: null });
+          setRates({ key: ratesKey, options, note: null, expiresAt });
           setSelectedQuoteId(options[0]?.quoteId ?? null);
           return;
         }
@@ -329,6 +353,7 @@ export function CheckoutView() {
     event?.preventDefault();
     if (submitting.current || !formValid || !canPay || phase === "redirecting") return;
     if (pinDeadline !== undefined && Date.now() >= pinDeadline) return;
+    if (!quote?.shippingAvailable && rateDeadline !== undefined && Date.now() >= rateDeadline) return;
     submitting.current = true;
     setPhase("creating");setErrorMessage(null);setSupportTrace(null);let submitted=false;
     try{
@@ -459,6 +484,7 @@ export function CheckoutView() {
             </div>}
             {pinExpired && <p className="checkout-note" role="status">{PIN_RECONFIRM}</p>}
             {deliveryNote&&<p className="checkout-note" role="status">{deliveryNote}</p>}
+            {currentRates?.expired && <button className="button warm" type="button" onClick={() => setQuoteRevision(value => value + 1)}>Periksa kembali ongkir</button>}
           </fieldset>
           <fieldset disabled={busy}>
             <legend>3 · Pembayaran</legend>
