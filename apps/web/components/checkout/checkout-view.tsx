@@ -420,7 +420,7 @@ export function CheckoutView() {
   const busy = phase === "creating" || phase === "redirecting";
   const coveredCityMatch = coveredCities.find((city) => city.toLowerCase() === form.city.trim().toLowerCase()) ?? null;
   const editDestination = (field: "address" | "city" | "postalCode", value: string) => {
-    setForm(current => ({ ...current, [field]: value }));
+    setForm(current => ({ ...current, [field]: value, ...(selectedAddressId !== null && current[field] !== value ? { notes: "" } : {}) }));
     setSelectedAddressId(null);
     setPinConfirmation(null);
     setPinExpired(false);
@@ -476,7 +476,7 @@ export function CheckoutView() {
               <label>Nama penerima<input value={form.name} onChange={event => setForm({ ...form, name: event.target.value })} autoComplete="name" maxLength={80} /></label>
             </details>
             <label className="wide"><span id="checkout-delivery-notes-label">Catatan pengiriman (opsional)</span><textarea id="checkout-delivery-notes" aria-labelledby="checkout-delivery-notes-label" rows={2} maxLength={DELIVERY_NOTES_LIMIT} value={form.notes} onChange={event => setForm(current => ({ ...current, notes: event.target.value }))} aria-invalid={notesTooLong} aria-describedby="checkout-delivery-notes-hint" /></label>
-            <small id="checkout-delivery-notes-hint" className="checkout-note wide">{notesTooLong ? "Catatan alamat tersimpan melebihi 240 karakter. Ringkas catatan sebelum melanjutkan." : "Rumah, gedung, unit, RT/RW, atau petunjuk kurir. Periksa kembali jika alamat berubah."}</small>
+            <small id="checkout-delivery-notes-hint" className="checkout-note wide">{notesTooLong ? "Catatan alamat tersimpan melebihi 240 karakter. Ringkas catatan sebelum melanjutkan." : "Rumah, gedung, unit, RT/RW, atau petunjuk kurir. Catatan alamat tersimpan dikosongkan jika tujuan diubah; periksa kembali petunjuk kurir."}</small>
             <label className="wide">Alamat lengkap<textarea id="checkout-address" rows={3} maxLength={240} value={form.address} onChange={event => editDestination("address", event.target.value)} autoComplete="street-address" required /></label>
             <label>Kode pos<input value={form.postalCode} maxLength={12} onChange={event => editDestination("postalCode", event.target.value)} inputMode="numeric" autoComplete="postal-code" /></label>
             <label>Kota / Kabupaten<input list="checkout-covered-cities" value={form.city} onChange={event => editDestination("city", event.target.value)} onBlur={() => setForm(current => ({ ...current, city: canonicalCity(current.city) ?? "" }))} autoComplete="address-level2" maxLength={80} required /></label>
