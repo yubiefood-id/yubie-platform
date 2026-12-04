@@ -55,7 +55,7 @@ test("inputs stay fillable when the checkout session probe fails", async ({ page
   await page.getByRole("list", { name: "Hasil pencarian lokasi" }).getByRole("button").first().click();
   await page.getByRole("button", { name: "Konfirmasi titik pengiriman" }).click();
   await expect(page.getByLabel("Email")).toHaveValue("mobile-user@example.invalid");
-  await expect(page.getByText(/🚚 Gratis ongkir — pengiriman ke Kabupaten Bogor gratis \(Rp0\)/)).toBeVisible();
+  await expect(page.getByText(/Gratis ongkir dapat berlaku di Kabupaten Bogor/)).toBeVisible();
   await expect(page.getByText(/Gratis ongkir ke Kabupaten Bogor/)).toBeVisible();
   // The pay button — not the fields — carries the admission gate.
   const pay = page.getByRole("button", { name: /^Bayar/ });
@@ -82,7 +82,7 @@ test("legacy mobile browsers (no Web Locks, no AbortSignal.timeout) can complete
   await search.fill("Jl. Raya Cibinong");
   await page.getByRole("list", { name: "Hasil pencarian lokasi" }).getByRole("button").first().click();
   await page.getByRole("button", { name: "Konfirmasi titik pengiriman" }).click();
-  await expect(page.getByText(/🚚 Gratis ongkir — pengiriman ke Kabupaten Bogor gratis \(Rp0\)/)).toBeVisible();
+  await expect(page.getByText(/Gratis ongkir dapat berlaku di Kabupaten Bogor/)).toBeVisible();
   await expect(page.getByRole("button", { name: /^Bayar Rp/ })).toBeEnabled();
   // The fallback timer must not abort the settled session/quote requests.
   await expect(page.getByText("Pembayaran belum tersedia.")).toHaveCount(0);

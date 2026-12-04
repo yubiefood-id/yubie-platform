@@ -84,6 +84,10 @@ test("paid courier order packs, books exactly once, and provider events drive se
   const originalFetch = globalThis.fetch;
   try {
     await seedCourierOrder(db, "ord_ship_1");
+    // A postal quote stays postal after the dispatch origin acquires coordinates.
+    await db.client`UPDATE shipping_quotes SET quoted_origin='{"postalCode":"45363"}'::jsonb`;
+    await db.client`UPDATE shipping_origins SET postal_code='40201', latitude=-6.8, longitude=107.6`;
+    await db.client`UPDATE orders SET delivery_jsonb=delivery_jsonb || '{"pin":{"latitude":-6.81,"longitude":107.61}}'::jsonb WHERE id='ord_ship_1'`;
     const calls = [];
     globalThis.fetch = fakeProviderFetch(calls);
     const ops = new persistence.PostgresOperations(db, { writesEnabled: true, checkoutAdmission: "enabled", environment: "test" });
@@ -112,6 +116,11 @@ test("paid courier order packs, books exactly once, and provider events drive se
       await runShipmentDispatch(db, "test");
     }
     assert.equal(calls.booked, 1, "one physical package -> at most one provider booking");
+    const booking = JSON.parse(calls.find(({ url, init }) => url.endsWith("/v1/orders") && init.method === "POST").init.body);
+    assert.equal(String(booking.origin_postal_code), "45363");
+    assert.equal(String(booking.destination_postal_code), "40115");
+    assert.equal(booking.origin_latitude, undefined);
+    assert.equal(booking.destination_latitude, undefined);
     const booked = await db.client`SELECT status,provider_order_id,waybill_id,courier_company,actual_amount_idr FROM shipments`;
     assert.equal(booked[0].status, "booked");
     assert.equal(booked[0].provider_order_id, "bs_order_1");

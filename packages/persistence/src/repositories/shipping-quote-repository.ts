@@ -14,8 +14,8 @@ export class PostgresShippingQuoteRepository implements ShippingQuoteStore {
 
   async insert(record: ShippingQuoteRecord): Promise<UseCaseResult<void>> {
     await this.database.db.execute(sql`INSERT INTO shipping_quotes
-      (id,principal_key,cart_hash,destination_hash,origin_id,parcels_digest,courier_company,courier_service_code,courier_service_name,service_type,delivery_type,collection_method,offered_amount_idr,provider_amount_idr,subsidy_amount_idr,tax_amount_idr,tax_policy_version,status,valid_until,created_at)
-      VALUES (${record.id},${record.principalKey},${record.cartHash},${record.destinationHash},${record.originId},${record.parcelsDigest},${record.courierCompany},${record.courierServiceCode},${record.courierServiceName ?? null},${record.serviceType ?? null},${record.deliveryType},'pickup',${record.offeredAmountIdr},${record.providerAmountIdr},${record.subsidyAmountIdr},${record.taxAmountIdr},${record.taxPolicyVersion},'quoted',${record.validUntil}::timestamptz,${record.createdAt}::timestamptz)`);
+      (id,principal_key,cart_hash,destination_hash,origin_id,quoted_origin,parcels_digest,courier_company,courier_service_code,courier_service_name,service_type,delivery_type,collection_method,offered_amount_idr,provider_amount_idr,subsidy_amount_idr,tax_amount_idr,tax_policy_version,status,valid_until,created_at)
+      VALUES (${record.id},${record.principalKey},${record.cartHash},${record.destinationHash},${record.originId},${record.quotedOrigin ? JSON.stringify(record.quotedOrigin) : null}::jsonb,${record.parcelsDigest},${record.courierCompany},${record.courierServiceCode},${record.courierServiceName ?? null},${record.serviceType ?? null},${record.deliveryType},'pickup',${record.offeredAmountIdr},${record.providerAmountIdr},${record.subsidyAmountIdr},${record.taxAmountIdr},${record.taxPolicyVersion},'quoted',${record.validUntil}::timestamptz,${record.createdAt}::timestamptz)`);
     return { ok: true, value: undefined };
   }
 
@@ -42,6 +42,7 @@ export class PostgresShippingQuoteRepository implements ShippingQuoteStore {
 
 type QuoteRow = {
   id: string; principal_key: string; cart_hash: string; destination_hash: string; origin_id: string; parcels_digest: string;
+  quoted_origin: ShippingQuoteRecord["quotedOrigin"] | null;
   courier_company: string; courier_service_code: string; courier_service_name: string | null; service_type: string | null;
   delivery_type: "now" | "scheduled"; offered_amount_idr: number; provider_amount_idr: number; subsidy_amount_idr: number;
   tax_amount_idr: number; tax_policy_version: string; valid_until: Date; created_at: Date; consumed_at: Date | null; order_id: string | null;
@@ -55,6 +56,7 @@ function mapRow(row: unknown): ShippingQuoteRecord {
     cartHash: r.cart_hash,
     destinationHash: r.destination_hash,
     originId: r.origin_id,
+    ...(r.quoted_origin ? { quotedOrigin: r.quoted_origin } : {}),
     parcelsDigest: r.parcels_digest,
     courierCompany: r.courier_company,
     courierServiceCode: r.courier_service_code,

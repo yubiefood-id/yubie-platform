@@ -94,7 +94,7 @@ function buildContext() {
   };
 }
 
-const MANAGED = ["API_PROXY_TOKEN", "YUBIE_ENV", "NODE_ENV", "COMMERCE_PROVIDER"];
+const MANAGED = ["API_PROXY_TOKEN", "YUBIE_ENV", "NODE_ENV", "COMMERCE_PROVIDER", "YUBIE_CHECKOUT_ADMISSION"];
 const ORIGINAL = Object.fromEntries(MANAGED.map((name) => [name, process.env[name]]));
 
 function withEnv(overrides, run) {
@@ -255,6 +255,34 @@ test("checkout rejects a pin proved for a different city before calling the prov
     assert.equal(rejected.status, 400);
     assert.deepEqual(await rejected.json(), { ok: false, code: "DELIVERY_PIN_INVALID" });
     assert.equal(stubProvider.created, 0);
+  });
+});
+
+test("an expired delivery proof recovers the existing checkout but cannot create a new one", async () => {
+  await withEnv({ YUBIE_ENV: "development" }, async () => {
+    const context = buildContext();
+    let now = Date.parse(context.clock.now());
+    context.clock = { now: () => new Date(now).toISOString() };
+    setAppContext(context);
+    stubProvider.created = 0;
+    stubProvider.mode = "ok";
+    const browser = "b".repeat(43);
+    const point = { latitude: -6.81, longitude: 107.61 };
+    const address = { city: "Kota Bandung", postalCode: "40115" };
+    const validationToken = issueCustomerPinToken({ ...point, address }, browser, context);
+    const body = { ...checkoutBody, delivery: { ...address, phone: "080000000000", address: "Jl. Fixture No. 1",
+      pin: { ...point, source: "map", confirmed: true, validationToken } } };
+    const headers = { cookie: "yubie_browser=" + browser + "; yubie_checkout=" + "g".repeat(43), "idempotency-key": "pin-replay" };
+    const first = await post("/v1/checkouts", body, headers);
+    assert.equal(first.status, 201);
+    now += 300_001;
+    const replay = await post("/v1/checkouts", body, headers);
+    assert.equal(replay.status, 201);
+    assert.deepEqual(await replay.json(), await first.json());
+    const fresh = await post("/v1/checkouts", body, { ...headers, "idempotency-key": "pin-new" });
+    assert.equal(fresh.status, 400);
+    assert.deepEqual(await fresh.json(), { ok: false, code: "DELIVERY_PIN_INVALID" });
+    assert.equal(stubProvider.created, 1);
   });
 });
 

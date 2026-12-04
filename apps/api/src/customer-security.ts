@@ -15,19 +15,20 @@ function csrf(browser: string): string {
 function pinSignature(payload: string): string { return createHmac("sha256", customerKey()).update("delivery-pin:" + payload).digest("hex"); }
 function pinBrowser(browser: string): string { return createHmac("sha256", customerKey()).update("delivery-pin-browser:" + browser).digest("hex"); }
 /** Receipt is issued only after an ID-country provider result; never a login credential. */
-export function issueCustomerPinToken(point: { latitude: number; longitude: number; address?: { city?: string } }, browser: string, ctx: AppContext): string {
+export function issueCustomerPinToken(point: { latitude: number; longitude: number; address?: { city?: string; postalCode?: string } }, browser: string, ctx: AppContext): string {
   const issued = Date.parse(ctx.clock.now());
-  const payload = Buffer.from(JSON.stringify({ latitude: point.latitude, longitude: point.longitude, countryCode: "ID", city: point.address?.city?.trim().toLowerCase() ?? null, browser: pinBrowser(browser), issued, expires: issued + 300_000 })).toString("base64url");
+  const payload = Buffer.from(JSON.stringify({ latitude: point.latitude, longitude: point.longitude, countryCode: "ID", city: point.address?.city?.trim().toLowerCase() ?? null, postalCode: point.address?.postalCode?.trim() || null, browser: pinBrowser(browser), issued, expires: issued + 300_000 })).toString("base64url");
   return payload + "." + pinSignature(payload);
 }
-export function verifyCustomerPin(pin: DeliveryPinInput, browser: string, ctx: AppContext, city?: string): boolean {
+export function verifyCustomerPin(pin: DeliveryPinInput, browser: string, ctx: AppContext, city?: string, options: { allowExpired?: boolean; postalCode?: string } = {}): boolean {
   const value = pin.validationToken;
   if (!value || value.length > 2048) return false;
   const [payload, signature, extra] = value.split(".");
   if (!payload || !signature || extra || !/^[A-Za-z0-9_-]+$/.test(payload) || !/^[a-f0-9]{64}$/.test(signature) || !tokensMatch(signature, pinSignature(payload))) return false;
   try {
     const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")), now = Date.parse(ctx.clock.now());
-    return data.countryCode === "ID" && (city === undefined || data.city === city.trim().toLowerCase()) && data.browser === pinBrowser(browser) && data.latitude === pin.latitude && data.longitude === pin.longitude && Number.isFinite(data.issued) && Number.isFinite(data.expires) && data.issued <= now && data.expires > now && data.expires - data.issued === 300_000;
+    if (options.postalCode !== undefined && data.postalCode !== options.postalCode.trim()) return false;
+    return data.countryCode === "ID" && (city === undefined || data.city === city.trim().toLowerCase()) && data.browser === pinBrowser(browser) && data.latitude === pin.latitude && data.longitude === pin.longitude && Number.isFinite(data.issued) && Number.isFinite(data.expires) && data.issued <= now && (options.allowExpired === true || data.expires > now) && data.expires - data.issued === 300_000;
   } catch { return false; }
 }
 export function customerBootstrap(request: Request, ctx: AppContext) {

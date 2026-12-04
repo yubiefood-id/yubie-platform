@@ -156,12 +156,14 @@ export function CheckoutView() {
     setPin(confirmed);
     setQuoteRevision(value => value + 1);
     if (!selection) return;
-    setSelectedAddressId(null);
+    const savedPin = savedAddresses?.find(row => row.id === selectedAddressId)?.pin;
+    const reconfirmingSaved = !!savedPin && confirmed?.latitude === savedPin.latitude && confirmed.longitude === savedPin.longitude;
+    if (!reconfirmingSaved) setSelectedAddressId(null);
     setForm(current => ({
       ...current,
-      address: selection.label.trim().length <= 240 ? selection.label.trim() : "",
-      city: canonicalCity(selection.address?.city) ?? "",
-      postalCode: selection.address?.postalCode?.trim() ?? "",
+      address: reconfirmingSaved ? current.address : selection.label.trim().length <= 240 ? selection.label.trim() : "",
+      city: canonicalCity(selection.address?.city) ?? (reconfirmingSaved ? current.city : ""),
+      postalCode: selection.address?.postalCode?.trim() || (reconfirmingSaved ? current.postalCode : ""),
     }));
   };
   /** Explicit saved-address pick: fills the delivery fields from one account record — the customer's one-tap full
@@ -334,6 +336,11 @@ export function CheckoutView() {
         }
         if(outcome==="sold_out"||outcome==="invalid"||outcome==="provider_refused"){
           if (await recover()) return;
+          if (payload?.code === "DELIVERY_PIN_INVALID") {
+            setPin(null);
+            setQuoteRevision(value => value + 1);
+            setPickerRevision(value => value + 1);
+          }
           localStorage.removeItem(CHECKOUT_ATTEMPT_STORAGE_KEY);
           setPhase(outcome==="sold_out"?"stock_unavailable":"error");setErrorMessage(outcome==="sold_out"?"Stok item berubah. Keranjang tetap tersimpan; periksa varian dan jumlahnya.":outcome==="provider_refused"?"Penyedia pembayaran menolak permintaan. Hubungi Yubie jika masalah berulang.":payload?.code === "DELIVERY_PIN_INVALID" ? PIN_RECONFIRM : "Data checkout belum valid. Periksa kembali isian Anda.");return;
         }
@@ -412,7 +419,7 @@ export function CheckoutView() {
               {form.city.trim()===""
                 ? "Kota pengiriman terisi otomatis dari lokasi, pencarian alamat, atau alamat tersimpan di atas."
                 : coveredCityMatch
-                  ? `🚚 Gratis ongkir — pengiriman ke ${coveredCityMatch} gratis (Rp0) dan sudah termasuk dalam total.`
+                  ? `Gratis ongkir dapat berlaku di ${coveredCityMatch}. Konfirmasi titik pengiriman untuk memeriksa alamat ini.`
                   : coveredCities.length===0
                     ? "Gratis ongkir berlaku untuk kota tertentu — ketersediaan diverifikasi otomatis dari alamat Anda."
                     : `Gratis ongkir (Rp0) saat ini tersedia untuk: ${coveredCities.join(", ")}. Di luar area itu, ongkir kurir dihitung otomatis dari alamat lengkap.`}

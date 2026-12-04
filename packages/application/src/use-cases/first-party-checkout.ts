@@ -66,6 +66,10 @@ export interface CreateFirstPartyCheckoutInput {
   /** SHIPPING_POLICY name; resolved server-side, never client-supplied. */
   shippingPolicy?: string;
   requireApprovedShipping?: boolean;
+  /** A boundary-verified destination can claim an existing city benefit. */
+  verifiedCityCoverage?: boolean;
+  /** Only an existing principal-scoped idempotency result may be returned. */
+  replayOnly?: boolean;
   /**
    * Server-issued quote id from POST /v1/shipping/rates (ADR-014 courier
    * path). The stored quote — never a browser amount — prices the order; a
@@ -332,6 +336,7 @@ export async function createFirstPartyCheckout(
         if (!stored.ok) return stored;
         if (stored.value) return replayStored(stored.value.responseJson);
       }
+      if (input.replayOnly) return err({ code: "delivery_pin_invalid", message: "Confirm the delivery point again.", retryable: false, requestId: "checkout" });
       const open = await openIntentOutcome(repos, input.idempotencyPrincipal, intentHash, principals);
       if (!open) return null;
       if (idempotencyKey) {
@@ -424,7 +429,7 @@ export async function createFirstPartyCheckout(
       }
       if(await repos.inventory.checkoutFrozen?.() || await repos.payments.hasFinancialException())throw new CheckoutSafetyHoldError();
       if (input.requireApprovedShipping) {
-        const approved = await repos.shipping?.authorize(input.delivery?.city ?? "", deps.clock.now());
+        const approved = input.verifiedCityCoverage === false ? null : await repos.shipping?.authorize(input.delivery?.city ?? "", deps.clock.now());
         if (approved) {
           shipping = approved;
           draftOrder.shipping = approved;

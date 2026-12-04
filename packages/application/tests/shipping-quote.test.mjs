@@ -160,6 +160,11 @@ test("a confirmed point changes the quote destination and is used for coordinate
     cartHash: shippingCartHash(input.lines), destinationHash: shippingDestinationHash(moved), orderId: "ord_1", now: NOW,
   });
   assert.equal(stale, null);
+  const consumed = await consumeCheckoutShippingQuote({ shippingQuotes: quotes }, {
+    quoteId: first.value.options[0].quoteId, principalKey: input.principalKey,
+    cartHash: shippingCartHash(input.lines), destinationHash: shippingDestinationHash(delivery), orderId: "ord_1", now: NOW,
+  });
+  assert.deepEqual(consumed.quotedOrigin, provider.calls[0].origin);
   const second = await requestShippingRates({ ...input, delivery: moved }, deps);
   assert.notEqual(first.value.options[0].quoteId, second.value.options[0].quoteId);
   assert.equal(provider.calls.length, 2);

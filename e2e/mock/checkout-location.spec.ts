@@ -75,7 +75,7 @@ test("GPS waits for confirmation before filling the delivery address", async ({ 
 
   await expect(page.getByRole("textbox", { name: "Alamat lengkap" })).toHaveValue(/Cibinong/);
   await expect(page.getByRole("textbox", { name: "Kode pos" })).toHaveValue("16911");
-  await expect(page.getByText(/🚚 Gratis ongkir — pengiriman ke Kabupaten Bogor gratis \(Rp0\)/)).toBeVisible();
+  await expect(page.getByText(/Gratis ongkir dapat berlaku di Kabupaten Bogor/)).toBeVisible();
   await expect(page.getByText(/Gratis ongkir ke Kabupaten Bogor/)).toBeVisible();
 });
 

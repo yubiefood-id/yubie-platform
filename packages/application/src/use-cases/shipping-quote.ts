@@ -8,6 +8,7 @@ import {
   type OrderDeliveryPoint,
   type OrderShipping,
   type ShippingQuoteRecord,
+  type ShippingQuoteOrigin,
   type SkuShippingProfileRecord,
   type SkuStorageClass,
   type UseCaseResult,
@@ -59,7 +60,7 @@ export function shippingDestinationHash(delivery: QuoteDestination): string {
 function rateLocations(
   origin: ShippingOriginRecordLite,
   delivery: QuoteDestination,
-): { origin: RateLocation; destination: RateLocation } | null {
+): { origin: ShippingQuoteOrigin; destination: RateLocation } | null {
   if (delivery.pin && origin.latitude !== null && origin.longitude !== null) {
     return { origin: { latitude: origin.latitude, longitude: origin.longitude }, destination: delivery.pin };
   }
@@ -192,7 +193,7 @@ export interface ShippingRatesDeps {
  * per keystroke. No HTTP call happens inside a transaction.
  */
 export async function requestShippingRates(
-  input: { principalKey: string; lines: ReadonlyArray<{ productId: string; sizeId: string; quantity: number }>; delivery: QuoteDestination; subsidizedFree?: { maxSubsidyIdr: number } | undefined },
+  input: { principalKey: string; lines: ReadonlyArray<{ productId: string; sizeId: string; quantity: number }>; delivery: QuoteDestination; verifiedCityCoverage?: boolean; subsidizedFree?: { maxSubsidyIdr: number } | undefined },
   deps: ShippingRatesDeps,
 ): Promise<UseCaseResult<ShippingRatesOutcome>> {
   const now = deps.clock.now();
@@ -203,7 +204,7 @@ export async function requestShippingRates(
     return err({ code: "validation", message: "Cart lines are unavailable for shipping.", retryable: false, requestId: "shipping" });
   }
 
-  const covered = await deps.tx.run("shipping.coverage", async (repos) => (repos.shipping ? repos.shipping.authorize(input.delivery.city, now) : null));
+  const covered = input.verifiedCityCoverage === false ? null : await deps.tx.run("shipping.coverage", async (repos) => (repos.shipping ? repos.shipping.authorize(input.delivery.city, now) : null));
   if (covered) {
     // Issue #73 P0-C: free coverage stays Rp0 for the customer, but when the
     // owner has armed the subsidy lever the server still resolves a REAL
@@ -251,6 +252,7 @@ export async function requestShippingRates(
       cartHash: freeCartHash,
       destinationHash: freeDestinationHash,
       originId: freeOrigin.id,
+      quotedOrigin: freeLocations.origin,
       parcelsDigest: parcelsDigest(freeParcel.items),
       courierCompany: compliant.courierCompany,
       courierServiceCode: compliant.courierServiceCode,
@@ -347,6 +349,7 @@ export async function requestShippingRates(
       cartHash,
       destinationHash,
       originId: origin.id,
+      quotedOrigin: locations.origin,
       parcelsDigest: digest,
       courierCompany: rate.courierCompany,
       courierServiceCode: rate.courierServiceCode,

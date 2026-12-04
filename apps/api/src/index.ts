@@ -159,12 +159,18 @@ function integerField(value: unknown): number | null {
  * reused idempotency key are both 409s with DIFFERENT meanings; a provider
  * outage/ambiguity is retryable 503, never "line unavailable".
  */
-function verifiedCheckoutDelivery<T extends { city: string; pin?: DeliveryPinInput | undefined }>(delivery: T, request: Request, ctx: AppContext) {
+function verifiedCheckoutDelivery<T extends { city: string; pin?: DeliveryPinInput | undefined }>(delivery: T, request: Request, ctx: AppContext, allowExpired = false) {
   const { pin, ...address } = delivery;
   if (!pin) return address;
   const browser = customerCookie(request, "yubie_browser");
-  if (!browser || !verifyCustomerPin(pin, browser, ctx, delivery.city)) return null;
+  if (!browser || !verifyCustomerPin(pin, browser, ctx, delivery.city, { allowExpired })) return null;
   return { ...address, pin: { latitude: pin.latitude, longitude: pin.longitude } };
+}
+
+function verifiedCityCoverage(delivery: { city: string; postalCode?: string | undefined; pin?: DeliveryPinInput | undefined } | undefined, request: Request, ctx: AppContext): boolean {
+  const browser = customerCookie(request, "yubie_browser");
+  return !!(browser && delivery?.pin && delivery.postalCode &&
+    verifyCustomerPin(delivery.pin, browser, ctx, delivery.city, { postalCode: delivery.postalCode }));
 }
 
 function invalidDeliveryPin() {
@@ -175,6 +181,8 @@ function checkoutError(code: string): { status: number; code: string } {
   switch (code) {
     case "shipping_unavailable":
       return { status: 503, code: "SHIPPING_UNAVAILABLE" };
+    case "delivery_pin_invalid":
+      return { status: 400, code: "DELIVERY_PIN_INVALID" };
     case "shipping_quote_stale":
       return { status: 409, code: "SHIPPING_QUOTE_STALE" };
     case "checkout_safety_hold":
@@ -347,7 +355,7 @@ async function routeRequest(request: Request, requestId: string): Promise<Respon
     if(!principal)return json({ok:false,code:"INVALID_REQUEST"},{status:400,headers:{"cache-control":"no-store"}});
     const delivery = verifiedCheckoutDelivery(parsed.data.delivery, request, ctx);
     if (!delivery) return invalidDeliveryPin();
-    const result=await requestShippingRates({principalKey:principal,lines:parsed.data.lines,delivery},{
+    const result=await requestShippingRates({principalKey:principal,lines:parsed.data.lines,delivery,verifiedCityCoverage:verifiedCityCoverage(parsed.data.delivery,request,ctx)},{
       provider:ctx.shippingProvider,tx:ctx.tx,
       couriers:(process.env.BITESHIP_COURIERS??"").trim()||null,
       ...(ctx.shippingQuotes?{quotes:ctx.shippingQuotes}:{}),
@@ -366,7 +374,7 @@ async function routeRequest(request: Request, requestId: string): Promise<Respon
     const delivery = parsed.data.delivery && verifiedCheckoutDelivery(parsed.data.delivery, request, ctx);
     if (delivery === null) return invalidDeliveryPin();
     const proof=parsed.data.promoCode&&user.value?await currentCustomerProof(request,ctx):undefined;
-    const result=await quoteCheckout({lines:parsed.data.lines,...(parsed.data.delivery?{city:parsed.data.delivery.city}:{}),...(parsed.data.promoCode?{promoCode:parsed.data.promoCode}:{}),userId:user.value?.id??null,...(proof?{customerProof:proof}:{})},{tx:ctx.tx,clock:ctx.clock});
+    const result=await quoteCheckout({lines:parsed.data.lines,verifiedCityCoverage:verifiedCityCoverage(parsed.data.delivery,request,ctx),...(parsed.data.delivery?{city:parsed.data.delivery.city}:{}),...(parsed.data.promoCode?{promoCode:parsed.data.promoCode}:{}),userId:user.value?.id??null,...(proof?{customerProof:proof}:{})},{tx:ctx.tx,clock:ctx.clock});
     if(!result.ok){const mapping=checkoutError(result.error.code);return json({ok:false,code:mapping.code},{status:mapping.status,headers:{"cache-control":"no-store"}});}
     // Issue #73 P0-C: when this destination is free-covered AND the owner has
     // armed the subsidy lever, mint (or reuse) a subsidized server quote so a
@@ -495,9 +503,15 @@ async function routeRequest(request: Request, requestId: string): Promise<Respon
       if (!principal) return json({ ok: false, code: "INVALID_REQUEST" }, { status: 400 });
       const cookieHeaders: Record<string, string> = guestCookie ? { "set-cookie": guestCookie } : {};
       const customerProof = parsed.data.promoCode && sessionUser.value ? await currentCustomerProof(request, ctx) : undefined;
-      const delivery = parsed.data.delivery && verifiedCheckoutDelivery(parsed.data.delivery, request, ctx);
+      const verifiedDelivery = parsed.data.delivery && verifiedCheckoutDelivery(parsed.data.delivery, request, ctx);
+      const replayOnly = verifiedDelivery === null;
+      const delivery = replayOnly && parsed.data.delivery
+        ? verifiedCheckoutDelivery(parsed.data.delivery, request, ctx, true)
+        : verifiedDelivery;
       if (delivery === null) return invalidDeliveryPin();
       const result = await createFirstPartyCheckout({
+        replayOnly,
+        verifiedCityCoverage: verifiedCityCoverage(parsed.data.delivery, request, ctx),
         lines: parsed.data.lines,
         customerEmail: parsed.data.customerEmail,
         requestId,

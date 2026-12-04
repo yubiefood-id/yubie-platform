@@ -150,7 +150,11 @@ export interface SkuShippingProfileRecord {
   createdAt: string;
 }
 
+export type ShippingQuoteOrigin = { postalCode: string } | { latitude: number; longitude: number };
+
 export interface ShippingQuoteRecord {
+  /** Origin addressing as sent to the rate provider. Older quotes used postcodes. */
+  quotedOrigin?: ShippingQuoteOrigin;
   id: string;
   principalKey: string;
   cartHash: string;
