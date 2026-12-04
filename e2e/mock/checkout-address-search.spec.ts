@@ -205,3 +205,61 @@ test("picking another saved address switches every field", async ({ page }) => {
   await expect(page.getByRole("textbox", { name: "Kode pos" })).toHaveValue("16915");
   await expect(page.locator(".saved-addresses li.selected")).toContainText("Jl. Kedua No. 2");
 });
+
+test("saved supplemental delivery details survive reconfirmation and checkout submission", async ({ page }) => {
+  await page.route("**/api/auth/session", route => route.fulfill({ json: { ok: true, data: {
+    authenticated: true, csrfToken: "0".repeat(64), mapsAvailable: true, user: { email: "saved@example.invalid" },
+  } } }));
+  const street = DETAILS.data.label;
+  await page.route("**/api/account/addresses", route => route.fulfill({ json: { ok: true, data: [
+    { id: "a1", isDefault: true, pin: { latitude: DETAILS.data.latitude, longitude: DETAILS.data.longitude },
+      address: { recipientName: "Penerima Uji", recipientPhone: "+12025550100", fullAddress: street,
+        city: "Kabupaten Bogor", postalCode: "16911", building: "Unit 7", rt: "002", rw: "003", notes: "Titip ke resepsionis" } },
+    { id: "a2", isDefault: false, pin: null, address: { recipientName: "Penerima Kedua", recipientPhone: "+12025550100",
+      fullAddress: "Jl. Kedua No. 2, Cibinong", city: "Kabupaten Bogor", postalCode: "16915" } },
+  ] } }));
+  await page.route("**/api/checkout", route => route.fulfill({ status: 400, json: { ok: false, code: "PAYMENT_CREATE_REFUSED" } }));
+  await openCheckout(page);
+  const notes = page.getByLabel("Catatan pengiriman (opsional)", { exact: true });
+  await expect(notes).toHaveValue("Unit 7; RT 002 / RW 003; Titip ke resepsionis");
+  await page.locator(".saved-address-option").filter({ hasText: "Jl. Kedua No. 2" }).click();
+  await expect(notes).toHaveValue("");
+  await page.locator(".saved-address-option").filter({ hasText: street }).click();
+  await expect(notes).toHaveValue("Unit 7; RT 002 / RW 003; Titip ke resepsionis");
+  await page.getByRole("button", { name: "Periksa titik tersimpan" }).click();
+  await page.getByRole("button", { name: "Konfirmasi titik pengiriman", exact: true }).click();
+  await expect(page.getByText(/Titik pengiriman sudah dikonfirmasi/)).toBeVisible();
+  await notes.fill("Unit 7; RT 002 / RW 003; Hubungi resepsionis");
+  await expect(page.getByLabel("Alamat lengkap")).toHaveValue(street);
+  await expect(page.getByText(/Titik pengiriman sudah dikonfirmasi/)).toBeVisible();
+  const pay = page.getByRole("button", { name: /^Bayar Rp/ });
+  await expect(pay).toBeEnabled();
+  const submitted = page.waitForRequest(request => request.url().endsWith("/api/checkout") && request.method() === "POST");
+  await pay.click();
+  expect((await submitted).postDataJSON().delivery).toMatchObject({
+    address: street, notes: "Unit 7; RT 002 / RW 003; Hubungi resepsionis",
+    pin: { latitude: DETAILS.data.latitude, longitude: DETAILS.data.longitude, confirmed: true, validationToken: "synthetic-proof" },
+  });
+});
+
+test("over-limit combined saved notes are visible and block payment until edited", async ({ page }) => {
+  await page.route("**/api/auth/session", route => route.fulfill({ json: { ok: true, data: {
+    authenticated: true, mapsAvailable: false, user: { email: "saved@example.invalid" },
+  } } }));
+  const original = "Unit 7; " + "x".repeat(240);
+  await page.route("**/api/account/addresses", route => route.fulfill({ json: { ok: true, data: [
+    { id: "a1", isDefault: true, pin: null, address: { recipientName: "Penerima Uji", recipientPhone: "+12025550100",
+      fullAddress: "Jl. Manual No. 9", city: "Kabupaten Bogor", postalCode: "16911", building: "Unit 7", notes: "x".repeat(240) } },
+  ] } }));
+  let submissions = 0;
+  await page.route("**/api/checkout", route => { submissions++; return route.abort(); });
+  await openCheckout(page);
+  const notes = page.getByLabel("Catatan pengiriman (opsional)", { exact: true });
+  await expect(notes).toHaveValue(original);
+  await expect(page.getByText(/Catatan alamat tersimpan melebihi 240 karakter/)).toBeVisible();
+  await expect(page.locator("form.checkout-form button[type=submit]")).toBeDisabled();
+  expect(submissions).toBe(0);
+  await notes.fill("Unit 7; Titip ke resepsionis");
+  await expect(notes).toHaveAttribute("aria-invalid", "false");
+  await expect(page.getByRole("button", { name: /^Bayar Rp/ })).toBeEnabled();
+});
