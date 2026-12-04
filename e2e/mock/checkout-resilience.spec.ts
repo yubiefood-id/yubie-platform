@@ -106,3 +106,36 @@ test("upstream refusal has a distinct message and opaque support trace", async (
   await expect(page.getByText("Kode bantuan: test-payment-trace")).toBeVisible();
   expect(submissions).toBe(1);
 });
+
+test("an expired coordinate quote disables payment until the customer chooses manual delivery", async ({ page }) => {
+  await page.route("**/api/checkout/quote", route => {
+    const hasPin = Boolean(route.request().postDataJSON().delivery.pin);
+    return route.fulfill({ json: { ok: true, data: {
+      subtotalAmount: 9000, discountAmount: 0, shippingAmount: hasPin ? 0 : null, totalAmount: hasPin ? 9000 : null,
+      stockAvailable: true, shippingAvailable: hasPin,
+    } } });
+  });
+  await page.route("**/api/shipping/rates", route => route.fulfill({ json: { ok: true, data: { shipping: {
+    mode: "courier", options: [{ quoteId: "manual-quote", courierCompany: "JNE", courierServiceCode: "REG", courierServiceName: "Reguler", totalShippingIdr: 12000 }],
+  } } } }));
+  await page.clock.install();
+  await page.goto("/products");
+  await page.getByRole("button", { name: "Tambah", exact: true }).first().click();
+  await page.goto("/checkout");
+  await page.getByLabel("Email").fill("expiry@example.invalid");
+  await page.getByLabel("No. WhatsApp").fill("080000000000");
+  await page.getByRole("button", { name: "Cari alamat di Google Maps" }).click();
+  await page.getByLabel("Cari lokasi di Indonesia").fill("Jl. Raya Cibinong");
+  await page.getByRole("list", { name: "Hasil pencarian lokasi" }).getByRole("button").first().click();
+  await page.getByRole("button", { name: "Konfirmasi titik pengiriman" }).click();
+
+  const pay = page.locator("form.checkout-form").getByRole("button", { name: /^Bayar|^Pembayaran belum tersedia$/ });
+  await expect(pay).toBeEnabled();
+  await page.clock.fastForward(300_001);
+  await expect(page.getByText("Konfirmasi ulang titik pengiriman atau lanjutkan dengan alamat manual.")).toBeVisible();
+  await expect(pay).toBeDisabled();
+  await expect(page.getByLabel("Alamat lengkap")).toHaveValue(/Jl. Raya Cibinong/);
+  await page.getByRole("button", { name: "Masukkan alamat manual" }).click();
+  await expect(pay).toBeEnabled();
+  await expect(pay).toContainText(/21[.\s]?000/);
+});

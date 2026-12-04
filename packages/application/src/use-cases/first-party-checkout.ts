@@ -20,6 +20,7 @@ import {
   type OrderTotals,
   type PaymentProviderKind,
   type PaymentRecord,
+  type ShippingQuoteOrigin,
 } from "@yubie/domain";
 import type {
   Clock,
@@ -381,7 +382,7 @@ export async function createFirstPartyCheckout(
     customerEmail: input.customerEmail,
     customerPhone: phone?.e164 ?? null,
     customerName: input.customerName ?? null,
-    delivery: input.delivery ?? null,
+    delivery: input.delivery ? { ...input.delivery } : null,
     currency: "IDR",
     totals,
     totalAmount: totals.grandTotalAmount,
@@ -428,6 +429,7 @@ export async function createFirstPartyCheckout(
         return outcomeResult(open);
       }
       if(await repos.inventory.checkoutFrozen?.() || await repos.payments.hasFinancialException())throw new CheckoutSafetyHoldError();
+      let quotedOrigin: ShippingQuoteOrigin | undefined;
       if (input.requireApprovedShipping) {
         const approved = input.verifiedCityCoverage === false ? null : await repos.shipping?.authorize(input.delivery?.city ?? "", deps.clock.now());
         if (approved) {
@@ -446,6 +448,7 @@ export async function createFirstPartyCheckout(
               now,
             });
             if (subsidized) {
+              quotedOrigin = subsidized.quotedOrigin;
               shipping = subsidizedOrderShipping(subsidized);
               draftOrder.shipping = shipping;
             }
@@ -462,6 +465,7 @@ export async function createFirstPartyCheckout(
             now,
           });
           if (!quote) throw new ShippingQuoteStaleError();
+          quotedOrigin = quote.quotedOrigin;
           shipping = courierOrderShipping(quote);
           courierTaxAmount = quote.taxAmountIdr;
           draftOrder.shipping = shipping;
@@ -479,6 +483,7 @@ export async function createFirstPartyCheckout(
           now,
         });
         if (!quote) throw new ShippingQuoteStaleError();
+        quotedOrigin = quote.quotedOrigin;
         shipping = courierOrderShipping(quote);
         courierTaxAmount = quote.taxAmountIdr;
         draftOrder.shipping = shipping;
@@ -491,6 +496,11 @@ export async function createFirstPartyCheckout(
       totals = buildOrderTotals(subtotalAmount, shipping.amount, courierTaxAmount, promotion?.quote.discountAmount ?? 0);
       if (!isPayableTotal(totals.grandTotalAmount)) throw new CheckoutTotalError();
       draftOrder.totals = totals; draftOrder.totalAmount = totals.grandTotalAmount; paymentIntent.amount = totals.grandTotalAmount;
+      // Postal and manually fulfilled V1 orders do not need an exact point.
+      if (input.checkoutVersion !== 3 && draftOrder.delivery?.pin &&
+          (!quotedOrigin || !("latitude" in quotedOrigin))) {
+        delete draftOrder.delivery.pin;
+      }
       await repos.orders.save(draftOrder);
       if(idempotencyKey){
         const bound=await repos.idempotency.attachResource(claimInput,orderId);

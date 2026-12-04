@@ -167,10 +167,10 @@ function verifiedCheckoutDelivery<T extends { city: string; pin?: DeliveryPinInp
   return { ...address, pin: { latitude: pin.latitude, longitude: pin.longitude } };
 }
 
-function verifiedCityCoverage(delivery: { city: string; postalCode?: string | undefined; pin?: DeliveryPinInput | undefined } | undefined, request: Request, ctx: AppContext): boolean {
+function verifiedCityCoverage(delivery: { city: string; address: string; postalCode?: string | undefined; pin?: DeliveryPinInput | undefined } | undefined, request: Request, ctx: AppContext): boolean {
   const browser = customerCookie(request, "yubie_browser");
   return !!(browser && delivery?.pin && delivery.postalCode &&
-    verifyCustomerPin(delivery.pin, browser, ctx, delivery.city, { postalCode: delivery.postalCode }));
+    verifyCustomerPin(delivery.pin, browser, ctx, delivery.city, { postalCode: delivery.postalCode, address: delivery.address }));
 }
 
 function invalidDeliveryPin() {

@@ -258,6 +258,46 @@ test("checkout rejects a pin proved for a different city before calling the prov
   });
 });
 
+test("checkout quote and submit only grant city coverage for the verified street", async () => {
+  await withEnv({ YUBIE_ENV: "production", YUBIE_CHECKOUT_ADMISSION: "enabled", API_PROXY_TOKEN: "proxy-fixture" }, async () => {
+    const context = buildContext();
+    const tx = context.tx;
+    const shipping = { authorize: async () => ({ policy: "free_promotional", amount: 0 }) };
+    context.tx = { run: (operation, run) => tx.run(operation, repos => run({ ...repos, shipping })) };
+    setAppContext(context);
+    stubProvider.created = 0;
+    stubProvider.mode = "ok";
+    const browser = "b".repeat(43);
+    const point = { latitude: -6.81, longitude: 107.61 };
+    const address = { city: "Kota Bandung", postalCode: "40115" };
+    const label = "Jl. Fixture No. 1";
+    const validationToken = issueCustomerPinToken({ ...point, address, label }, browser, context);
+    const pin = { ...point, source: "map", confirmed: true, validationToken };
+    const delivery = { ...address, address: label, phone: "080000000000" };
+    const headers = { "x-api-proxy-token": "proxy-fixture", cookie: "yubie_browser=" + browser, "idempotency-key": "city-coverage-fixture" };
+    for (const invalid of [delivery, { ...delivery, address: "Jl. Fixture No. 2", pin }]) {
+      const input = { ...checkoutBody, delivery: invalid };
+      const quote = await post("/v1/checkouts/quote", input, headers);
+      assert.equal(quote.status, 200);
+      assert.equal((await quote.json()).data.shippingAvailable, false);
+      const checkout = await post("/v1/checkouts", input, headers);
+      assert.equal(checkout.status, 503);
+      assert.equal((await checkout.json()).code, "SHIPPING_UNAVAILABLE");
+    }
+    assert.equal(stubProvider.created, 0);
+    const input = { ...checkoutBody, delivery: { ...delivery, pin } };
+    const quote = await post("/v1/checkouts/quote", input, headers);
+    assert.equal(quote.status, 200);
+    assert.equal((await quote.json()).data.shippingAvailable, true);
+    const checkout = await post("/v1/checkouts", input, headers);
+    assert.equal(checkout.status, 201);
+    assert.equal(stubProvider.created, 1);
+    const { data } = await checkout.json();
+    const order = await context.orders.findByCheckoutRef(data.checkoutRef);
+    assert.deepEqual(order.value.delivery, delivery);
+  });
+});
+
 test("an expired delivery proof recovers the existing checkout but cannot create a new one", async () => {
   await withEnv({ YUBIE_ENV: "development" }, async () => {
     const context = buildContext();

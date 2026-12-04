@@ -5,6 +5,8 @@ export interface AddressDetails {
   province: string; city: string; district: string; subdistrict: string;
   postalCode: string; building: string; rt: string; rw: string; notes: string; countryCode: "ID";
 }
+export const DELIVERY_PIN_PROOF_TTL_MS = 300_000;
+
 export interface DeliveryPinInput {
   latitude: number; longitude: number; source: "device" | "google" | "map";
   confirmed: true; accuracyMeters?: number | undefined;

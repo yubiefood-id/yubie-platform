@@ -80,7 +80,10 @@ export function CheckoutView() {
   const [quoteRevision, setQuoteRevision] = useState(0);
   const [selectedQuoteId,setSelectedQuoteId]=useState<string|null>(null);
   const [mapsAvailable, setMapsAvailable] = useState(false);
-  const [pin, setPin] = useState<DeliveryPinInput | null>(null);
+  const [pinConfirmation, setPinConfirmation] = useState<{ pin: DeliveryPinInput; deadline: number } | null>(null);
+  const [pinExpired, setPinExpired] = useState(false);
+  const pin = pinConfirmation?.pin ?? null;
+  const pinDeadline = pinConfirmation?.deadline;
   const [pickerRevision, setPickerRevision] = useState(0);
   // Saved account addresses for logged-in customers (null = not loaded/guest).
   const [savedAddresses,setSavedAddresses]=useState<SavedAddress[]|null>(null);
@@ -149,11 +152,29 @@ export function CheckoutView() {
     if(!trimmed)return null;
     return coveredCitiesRef.current.find((covered)=>covered.toLowerCase()===trimmed.toLowerCase())??trimmed;
   },[]);
+  useEffect(() => {
+    if (pinDeadline === undefined) return;
+    const expire = () => {
+      if (Date.now() < pinDeadline) return;
+      setPinConfirmation(null);
+      setPinExpired(true);
+      setQuoteRevision(value => value + 1);
+    };
+    const timer = setTimeout(expire, Math.max(0, pinDeadline - Date.now()));
+    document.addEventListener("visibilitychange", expire);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", expire);
+    };
+  }, [pinDeadline]);
+
   const confirmLocation = (
     confirmed: DeliveryPinInput | null,
     selection?: { label: string; address?: Partial<Pick<DeliveryAddressInput, "city" | "postalCode">> },
+    deadline?: number,
   ) => {
-    setPin(confirmed);
+    setPinConfirmation(confirmed && deadline !== undefined ? { pin: confirmed, deadline } : null);
+    setPinExpired(false);
     setQuoteRevision(value => value + 1);
     if (!selection) return;
     const savedPin = savedAddresses?.find(row => row.id === selectedAddressId)?.pin;
@@ -175,7 +196,8 @@ export function CheckoutView() {
       address:row.address.fullAddress?.trim()||form.address,
       city:canonicalCity(row.address.city)??form.city,
       postalCode:row.address.postalCode?.trim()||form.postalCode}));
-    setPin(null);
+    setPinConfirmation(null);
+    setPinExpired(false);
     setQuoteRevision(value => value + 1);
     setPickerRevision(value => value + 1);
     setSelectedAddressId(row.id);
@@ -299,13 +321,14 @@ export function CheckoutView() {
   const subtotal = quote?.subtotalAmount??lines.reduce((sum,item)=>sum+item.lineTotal,0);
   const selectedOption = deliveryOptions.find(option => option.quoteId === selectedQuoteId) ?? null;
   const courierShippingIdr=selectedOption?selectedOption.totalShippingIdr:null;
-  const canPay=admission==="enabled"&&!!quote?.stockAvailable&&(!!quote?.shippingAvailable||courierShippingIdr!==null)&&(typeof quote?.totalAmount==="number"||courierShippingIdr!==null);
+  const canPay=!pinExpired&&admission==="enabled"&&!!quote?.stockAvailable&&(!!quote?.shippingAvailable||courierShippingIdr!==null)&&(typeof quote?.totalAmount==="number"||courierShippingIdr!==null);
   const displayShipping=quote?.shippingAvailable?quote.shippingAmount:courierShippingIdr;
   const total=quote?(quote.totalAmount??(courierShippingIdr!==null?subtotal-(quote.discountAmount??0)+courierShippingIdr:null)):null;
   const hasFlour=lines.some(({line})=>line.productId==="flour");
   const submit=async(event?:React.FormEvent)=>{
     event?.preventDefault();
     if (submitting.current || !formValid || !canPay || phase === "redirecting") return;
+    if (pinDeadline !== undefined && Date.now() >= pinDeadline) return;
     submitting.current = true;
     setPhase("creating");setErrorMessage(null);setSupportTrace(null);let submitted=false;
     try{
@@ -337,7 +360,8 @@ export function CheckoutView() {
         if(outcome==="sold_out"||outcome==="invalid"||outcome==="provider_refused"){
           if (await recover()) return;
           if (payload?.code === "DELIVERY_PIN_INVALID") {
-            setPin(null);
+            setPinConfirmation(null);
+            setPinExpired(true);
             setQuoteRevision(value => value + 1);
             setPickerRevision(value => value + 1);
           }
@@ -359,7 +383,8 @@ export function CheckoutView() {
   const editDestination = (field: "address" | "city" | "postalCode", value: string) => {
     setForm(current => ({ ...current, [field]: value }));
     setSelectedAddressId(null);
-    setPin(null);
+    setPinConfirmation(null);
+    setPinExpired(false);
     setQuoteRevision(revision => revision + 1);
     setPickerRevision(revision => revision + 1);
   };
@@ -419,7 +444,7 @@ export function CheckoutView() {
               {form.city.trim()===""
                 ? "Kota pengiriman terisi otomatis dari lokasi, pencarian alamat, atau alamat tersimpan di atas."
                 : coveredCityMatch
-                  ? `Gratis ongkir dapat berlaku di ${coveredCityMatch}. Konfirmasi titik pengiriman untuk memeriksa alamat ini.`
+                  ? `Gratis ongkir dapat berlaku di ${coveredCityMatch}. Lihat hasil verifikasi alamat di ringkasan pesanan.`
                   : coveredCities.length===0
                     ? "Gratis ongkir berlaku untuk kota tertentu — ketersediaan diverifikasi otomatis dari alamat Anda."
                     : `Gratis ongkir (Rp0) saat ini tersedia untuk: ${coveredCities.join(", ")}. Di luar area itu, ongkir kurir dihitung otomatis dari alamat lengkap.`}
@@ -432,6 +457,7 @@ export function CheckoutView() {
                 <span className="courier-price">{formatRupiah(option.totalShippingIdr)}</span>
               </label>)}
             </div>}
+            {pinExpired && <p className="checkout-note" role="status">{PIN_RECONFIRM}</p>}
             {deliveryNote&&<p className="checkout-note" role="status">{deliveryNote}</p>}
           </fieldset>
           <fieldset disabled={busy}>

@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import type { DeliveryAddressInput, DeliveryPinInput, OrderDeliveryPoint } from "@yubie/domain";
+import { DELIVERY_PIN_PROOF_TTL_MS, type DeliveryAddressInput, type DeliveryPinInput, type OrderDeliveryPoint } from "@yubie/domain";
 import { CustomerRequestError, customerRequest } from "@/lib/customer-api";
 import { DeliveryMap } from "./delivery-map";
 interface Suggestion { id: string; label: string; }
@@ -19,7 +19,7 @@ function locationFailure(error: unknown, fallback: string): string {
 }
 type Candidate = Omit<DeliveryPinInput, "confirmed">;
 
-export function LocationPicker({ available, pin, savedPoint, onConfirm, manualId }: { available: boolean; savedPoint?: OrderDeliveryPoint | null | undefined; pin?: DeliveryPinInput | null | undefined; onConfirm(pin: DeliveryPinInput | null, selection?: Selection): void; manualId: string }) {
+export function LocationPicker({ available, pin, savedPoint, onConfirm, manualId }: { available: boolean; savedPoint?: OrderDeliveryPoint | null | undefined; pin?: DeliveryPinInput | null | undefined; onConfirm(pin: DeliveryPinInput | null, selection?: Selection, proofDeadline?: number): void; manualId: string }) {
   const [candidate, setCandidate] = useState<Candidate | null>(null), [message, setMessage] = useState("");
   const [search, setSearch] = useState(""), [searching, setSearching] = useState(false), [busy, setBusy] = useState(false);
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]), [preview, setPreview] = useState("");
@@ -78,10 +78,11 @@ export function LocationPicker({ available, pin, savedPoint, onConfirm, manualId
   const confirm = async () => {
     if (!candidate || !available) return;
     const current = ++generation.current; setBusy(true); setMessage("");
+    const proofDeadline = Date.now() + DELIVERY_PIN_PROOF_TTL_MS;
     try {
       const proof = await customerRequest<{ validationToken: string; selection?: Selection }>("/api/locations/confirm", "POST", { latitude: candidate.latitude, longitude: candidate.longitude });
       if (!active.current || current !== generation.current) return;
-      onConfirm({ ...candidate, confirmed: true, validationToken: proof.validationToken }, proof.selection); setCandidate(null); setPreview("");
+      onConfirm({ ...candidate, confirmed: true, validationToken: proof.validationToken }, proof.selection, proofDeadline); setCandidate(null); setPreview("");
     } catch (error) { if (active.current && current === generation.current) setMessage(locationFailure(error, "Titik belum dapat dikonfirmasi. Pilih titik lain atau gunakan alamat manual.")); }
     finally { if (active.current && current === generation.current) setBusy(false); }
   };

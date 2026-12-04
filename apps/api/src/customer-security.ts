@@ -1,7 +1,7 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { tokensMatch, type CustomerProof } from "@yubie/application";
 import type { AppContext } from "./composition/create-app.js";
-import type { DeliveryPinInput } from "@yubie/domain";
+import { DELIVERY_PIN_PROOF_TTL_MS, type DeliveryPinInput } from "@yubie/domain";
 const localCsrfKey = randomBytes(32).toString("hex");
 const customerKey = () => process.env.API_PROXY_TOKEN || process.env.OTP_HASH_SECRET || localCsrfKey;
 export function customerCookie(request: Request, name: string): string | null {
@@ -14,13 +14,17 @@ function csrf(browser: string): string {
 }
 function pinSignature(payload: string): string { return createHmac("sha256", customerKey()).update("delivery-pin:" + payload).digest("hex"); }
 function pinBrowser(browser: string): string { return createHmac("sha256", customerKey()).update("delivery-pin-browser:" + browser).digest("hex"); }
-/** Receipt is issued only after an ID-country provider result; never a login credential. */
-export function issueCustomerPinToken(point: { latitude: number; longitude: number; address?: { city?: string; postalCode?: string } }, browser: string, ctx: AppContext): string {
+function pinAddress(address: string): string {
+  const normalized = address.normalize("NFC").trim().replace(/\s+/g, " ").toLowerCase();
+  return createHmac("sha256", customerKey()).update("delivery-pin-address:" + normalized).digest("hex");
+}
+/** Short-lived receipt of the provider-confirmed location and address label. */
+export function issueCustomerPinToken(point: { latitude: number; longitude: number; label?: string; address?: { city?: string; postalCode?: string } }, browser: string, ctx: AppContext): string {
   const issued = Date.parse(ctx.clock.now());
-  const payload = Buffer.from(JSON.stringify({ latitude: point.latitude, longitude: point.longitude, countryCode: "ID", city: point.address?.city?.trim().toLowerCase() ?? null, postalCode: point.address?.postalCode?.trim() || null, browser: pinBrowser(browser), issued, expires: issued + 300_000 })).toString("base64url");
+  const payload = Buffer.from(JSON.stringify({ latitude: point.latitude, longitude: point.longitude, countryCode: "ID", city: point.address?.city?.trim().toLowerCase() ?? null, postalCode: point.address?.postalCode?.trim() || null, addressProof: point.label?.trim() ? pinAddress(point.label) : null, browser: pinBrowser(browser), issued, expires: issued + DELIVERY_PIN_PROOF_TTL_MS })).toString("base64url");
   return payload + "." + pinSignature(payload);
 }
-export function verifyCustomerPin(pin: DeliveryPinInput, browser: string, ctx: AppContext, city?: string, options: { allowExpired?: boolean; postalCode?: string } = {}): boolean {
+export function verifyCustomerPin(pin: DeliveryPinInput, browser: string, ctx: AppContext, city?: string, options: { allowExpired?: boolean; postalCode?: string; address?: string } = {}): boolean {
   const value = pin.validationToken;
   if (!value || value.length > 2048) return false;
   const [payload, signature, extra] = value.split(".");
@@ -28,7 +32,8 @@ export function verifyCustomerPin(pin: DeliveryPinInput, browser: string, ctx: A
   try {
     const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")), now = Date.parse(ctx.clock.now());
     if (options.postalCode !== undefined && data.postalCode !== options.postalCode.trim()) return false;
-    return data.countryCode === "ID" && (city === undefined || data.city === city.trim().toLowerCase()) && data.browser === pinBrowser(browser) && data.latitude === pin.latitude && data.longitude === pin.longitude && Number.isFinite(data.issued) && Number.isFinite(data.expires) && data.issued <= now && (options.allowExpired === true || data.expires > now) && data.expires - data.issued === 300_000;
+    if (options.address !== undefined && data.addressProof !== pinAddress(options.address)) return false;
+    return data.countryCode === "ID" && (city === undefined || data.city === city.trim().toLowerCase()) && data.browser === pinBrowser(browser) && data.latitude === pin.latitude && data.longitude === pin.longitude && Number.isFinite(data.issued) && Number.isFinite(data.expires) && data.issued <= now && (options.allowExpired === true || data.expires > now) && data.expires - data.issued === DELIVERY_PIN_PROOF_TTL_MS;
   } catch { return false; }
 }
 export function customerBootstrap(request: Request, ctx: AppContext) {

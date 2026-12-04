@@ -66,7 +66,7 @@ test("searching an address and picking a suggestion fills every delivery field",
   await expect(page.getByRole("textbox", { name: "Alamat lengkap" })).toHaveValue(/Jl\. Raya Cibinong No\. 1/);
   await expect(page.getByRole("textbox", { name: "Kode pos" })).toHaveValue("16911");
   await expect(page.getByLabel("Kota / Kabupaten")).toHaveValue("Kabupaten Bogor");
-  await expect(page.getByText(/🚚 Gratis ongkir — pengiriman ke Kabupaten Bogor gratis \(Rp0\)/)).toBeVisible();
+  await expect(page.getByText(/Gratis ongkir dapat berlaku di Kabupaten Bogor/)).toBeVisible();
 });
 
 test("Enter inside the search box picks a suggestion and never submits a payment", async ({ page }) => {
@@ -129,7 +129,7 @@ test("a logged-in customer gets name and WhatsApp prefilled from the default sav
   // the checkout default) and the picker shows it selected with the badge.
   await expect(page.getByLabel("Alamat lengkap")).toHaveValue(/Jl\. Utama No\. 1/);
   await expect(page.getByRole("textbox", { name: "Kode pos" })).toHaveValue("16911");
-  await expect(page.getByText(/🚚 Gratis ongkir — pengiriman ke Kabupaten Bogor gratis \(Rp0\)/)).toBeVisible();
+  await expect(page.getByText(/Gratis ongkir dapat berlaku di Kabupaten Bogor/)).toBeVisible();
   const picker = page.locator(".saved-addresses");
   await expect(picker).toBeVisible();
   await expect(picker.locator(".address-default", { hasText: "Utama" })).toBeVisible();

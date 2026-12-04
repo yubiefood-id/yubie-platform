@@ -13,13 +13,15 @@ test('country-selection proof is bound to point and browser, expires, and cannot
  assert.equal(verifyCustomerPin({...point,validationToken},'other-browser',ctx,undefined,{allowExpired:true}),false);
 });
 
-test("checkout proof binds the point to the provider's city for coverage", () => {
+test("checkout proof binds the point to the provider's city, postcode and address for coverage", () => {
   const ctx = { clock: { now: () => "2026-10-23T12:00:00.000Z" } };
   const point = { latitude: -6.9, longitude: 107.6, source: "map", confirmed: true };
   const browser = "synthetic-browser-binding";
-  const validationToken = issueCustomerPinToken({ ...point, address: { city: "Kota Bandung", postalCode: "40115" } }, browser, ctx);
+  const validationToken = issueCustomerPinToken({ ...point, label: "Jl. Fixture No. 1", address: { city: "Kota Bandung", postalCode: "40115" } }, browser, ctx);
   assert.equal(verifyCustomerPin({ ...point, validationToken }, browser, ctx, "  KOTA BANDUNG "), true);
   assert.equal(verifyCustomerPin({ ...point, validationToken }, browser, ctx, "Kabupaten Bogor"), false);
   assert.equal(verifyCustomerPin({ ...point, validationToken }, browser, ctx, "Kota Bandung", { postalCode: "40115" }), true);
   assert.equal(verifyCustomerPin({ ...point, validationToken }, browser, ctx, "Kota Bandung", { postalCode: "16911" }), false);
+  assert.equal(verifyCustomerPin({ ...point, validationToken }, browser, ctx, "Kota Bandung", { address: " jl. fixture  no. 1 " }), true);
+  assert.equal(verifyCustomerPin({ ...point, validationToken }, browser, ctx, "Kota Bandung", { address: "Jl. Fixture No. 2" }), false);
 });
