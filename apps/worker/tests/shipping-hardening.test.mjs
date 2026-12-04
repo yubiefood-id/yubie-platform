@@ -115,6 +115,31 @@ test("P0-A pilot count is a hard maximum: 4 of 5 used with 5 ready -> exactly on
   } finally { globalThis.fetch = originalFetch; restore(); await cleanup(); }
 });
 
+test("courier booking forwards saved delivery notes without changing the verified address", { skip: !process.env.DATABASE_URL }, async () => {
+  const { db, cleanup } = await ephemeral();
+  const restore = setEnv();
+  const originalFetch = globalThis.fetch;
+  try {
+    await seedBase(db);
+    const calls = { posts: [] };
+    globalThis.fetch = countingFetch(calls);
+    for (const [orderId, note] of [["ord_notes", "Unit 7; RT 002 / RW 003; Titip ke resepsionis"], ["ord_no_notes", null]]) {
+      await seedOrder(db, orderId);
+      if (note !== null) await db.client`UPDATE orders SET delivery_jsonb = delivery_jsonb || ${JSON.stringify({ notes: note })}::jsonb WHERE id=${orderId}`;
+      await new persistence.PostgresShipmentRepository(db).ensureForPaidOrder({ orderId, checkoutRef: "ref_" + orderId, shipping: { policy: "courier", amount: 20000, quoteId: `sq_${orderId}` }, currency: "IDR" }, NOW());
+      await pack(db, orderId);
+    }
+    await runShipmentDispatch(db, "notes-test");
+    assert.equal(calls.posts.length, 2);
+    const withNotes = calls.posts.find(body => body.metadata.orderId === "ord_notes");
+    const withoutNotes = calls.posts.find(body => body.metadata.orderId === "ord_no_notes");
+    assert.equal(withNotes.destination_note, "Unit 7; RT 002 / RW 003; Titip ke resepsionis");
+    assert.equal(withNotes.destination_address, "Jl. Rumah 2");
+    assert.equal(withoutNotes.destination_address, "Jl. Rumah 2");
+    assert.equal(Object.hasOwn(withoutNotes, "destination_note"), false);
+  } finally { globalThis.fetch = originalFetch; restore(); await cleanup(); }
+});
+
 test("P0-A budget admission counts each new booking's estimated cost", { skip: !process.env.DATABASE_URL }, async () => {
   const { db, cleanup } = await ephemeral();
   const restore = setEnv({ SHIPPING_EXECUTION_MODE: "pilot", SHIPPING_PILOT_MAX_BOOKINGS: "10", SHIPPING_PILOT_BUDGET_IDR: "50000" });

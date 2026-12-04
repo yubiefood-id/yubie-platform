@@ -226,6 +226,10 @@ test("saved supplemental delivery details survive reconfirmation and checkout su
   await expect(notes).toHaveValue("");
   await page.locator(".saved-address-option").filter({ hasText: street }).click();
   await expect(notes).toHaveValue("Unit 7; RT 002 / RW 003; Titip ke resepsionis");
+  await page.getByLabel("Alamat lengkap").fill("Jl. Tujuan Baru No. 10");
+  await expect(notes).toHaveValue("");
+  await page.locator(".saved-address-option").filter({ hasText: street }).click();
+  await expect(notes).toHaveValue("Unit 7; RT 002 / RW 003; Titip ke resepsionis");
   await page.getByRole("button", { name: "Periksa titik tersimpan" }).click();
   await page.getByRole("button", { name: "Konfirmasi titik pengiriman", exact: true }).click();
   await expect(page.getByText(/Titik pengiriman sudah dikonfirmasi/)).toBeVisible();
