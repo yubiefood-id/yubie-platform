@@ -69,6 +69,32 @@ test("searching an address and picking a suggestion fills every delivery field",
   await expect(page.getByText(/Gratis ongkir dapat berlaku di Kabupaten Bogor/)).toBeVisible();
 });
 
+test("a Maps-adjusted point requires confirmation before it can enter a quote", async ({ page }) => {
+  const adjusted = { ...DETAILS.data, latitude: -6.49, longitude: 106.86 };
+  const quotePins: unknown[] = [];
+  await page.route("**/api/locations/autocomplete", route => route.fulfill({ json: { ok: true, data: SUGGESTIONS } }));
+  await page.route("**/api/locations/details", route => route.fulfill({ json: DETAILS }));
+  await page.route("**/api/locations/confirm", route => route.fulfill({ json: { ok: true, data: { validationToken: "adjusted-proof", selection: adjusted } } }));
+  await page.route("**/api/checkout/quote", route => {
+    quotePins.push(route.request().postDataJSON().delivery.pin);
+    return route.fulfill({ json: { ok: true, data: { subtotalAmount: 9000, shippingAmount: 0, totalAmount: 9000, stockAvailable: true, shippingAvailable: true } } });
+  });
+  await openCheckout(page);
+  await page.getByLabel("Email").fill("adjusted@example.invalid");
+  await page.getByLabel("No. WhatsApp").fill("080000000000");
+  await page.getByRole("button", { name: "Cari alamat di Google Maps" }).click();
+  await page.getByLabel("Cari lokasi di Indonesia").fill("Jl. Raya Cibinong");
+  await page.getByRole("list", { name: "Hasil pencarian lokasi" }).getByRole("button").first().click();
+  await page.getByRole("button", { name: "Konfirmasi titik pengiriman" }).click();
+  await expect(page.getByRole("button", { name: "Konfirmasi titik alamat", exact: true })).toBeVisible();
+  await expect(page.getByLabel("Alamat lengkap")).toHaveValue("");
+  expect(quotePins).toHaveLength(0);
+  await page.getByRole("button", { name: "Konfirmasi titik alamat", exact: true }).click();
+  await expect.poll(() => quotePins.at(-1)).toMatchObject({
+    latitude: adjusted.latitude, longitude: adjusted.longitude, confirmed: true, validationToken: "adjusted-proof",
+  });
+});
+
 test("Enter inside the search box picks a suggestion and never submits a payment", async ({ page }) => {
   let checkouts = 0;
   await page.route("**/api/checkout", async (route) => { checkouts++; await route.abort(); });

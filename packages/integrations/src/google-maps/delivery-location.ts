@@ -95,9 +95,13 @@ export class GoogleDeliveryLocationProvider implements DeliveryLocationProvider 
           ...(address ? { address } : {}),
         };
         const types = Array.isArray(result.types) ? result.types : [];
-        const streetLevel = result.partial_match !== true && object(result.geometry)?.location_type === "ROOFTOP" &&
+        const geometry = object(result.geometry);
+        const location = object(geometry?.location);
+        const streetLevel = result.partial_match !== true && geometry?.location_type === "ROOFTOP" &&
           (types.includes("street_address") || types.includes("premise") || types.includes("subpremise"));
-        if (streetLevel) return { ...selection, streetLevel: true };
+        if (streetLevel && location && point(location.lat, location.lng)) {
+          return { ...selection, latitude: location.lat as number, longitude: location.lng as number, streetLevel: true };
+        }
         fallback ??= selection;
       }
     }

@@ -59,8 +59,8 @@ test('places details also expose structured parts from the New API component sha
 test("reverse geocoding prefers a precise street result and keeps locality results as previews", async () => {
   const country = { types: ["country"], short_name: "ID" };
   const locality = { formatted_address: "Kabupaten Bogor", types: ["locality"], geometry: { location_type: "APPROXIMATE" }, address_components: [country] };
-  const street = { formatted_address: "Jl. Contoh No. 1", types: ["street_address"], geometry: { location_type: "ROOFTOP" }, address_components: [country] };
-  const results = [locality, { ...street, partial_match: true }];
+  const street = { formatted_address: "Jl. Contoh No. 1", types: ["street_address"], geometry: { location_type: "ROOFTOP", location: { lat: -6.49, lng: 106.86 } }, address_components: [country] };
+  const results = [locality, { ...street, geometry: { location_type: "ROOFTOP" } }, { ...street, partial_match: true }];
   const provider = new integrations.GoogleDeliveryLocationProvider({ apiKey: "synthetic", fetchFn: async () => Response.json({ status: "OK", results }) });
   const input = { latitude: -6.48, longitude: 106.85 };
   const approximate = await provider.reverse(input);
@@ -70,4 +70,5 @@ test("reverse geocoding prefers a precise street result and keeps locality resul
   const precise = await provider.reverse(input);
   assert.equal(precise.label, street.formatted_address);
   assert.equal(precise.streetLevel, true);
+  assert.deepEqual({ latitude: precise.latitude, longitude: precise.longitude }, { latitude: -6.49, longitude: 106.86 });
 });

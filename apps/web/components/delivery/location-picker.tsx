@@ -18,9 +18,15 @@ function locationFailure(error: unknown, fallback: string): string {
   return error.trace ? `${message} Kode bantuan: ${error.trace}.` : message;
 }
 type Candidate = Omit<DeliveryPinInput, "confirmed">;
+interface ResolvedPoint {
+  pin: DeliveryPinInput;
+  selection: Selection;
+  proofDeadline: number;
+}
 
 export function LocationPicker({ available, pin, savedPoint, onConfirm, manualId }: { available: boolean; savedPoint?: OrderDeliveryPoint | null | undefined; pin?: DeliveryPinInput | null | undefined; onConfirm(pin: DeliveryPinInput | null, selection?: Selection, proofDeadline?: number): void; manualId: string }) {
   const [candidate, setCandidate] = useState<Candidate | null>(null), [message, setMessage] = useState("");
+  const [resolvedPoint, setResolvedPoint] = useState<ResolvedPoint | null>(null);
   const [search, setSearch] = useState(""), [searching, setSearching] = useState(false), [busy, setBusy] = useState(false);
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]), [preview, setPreview] = useState("");
   const sessionToken = useRef<string | null>(null), active = useRef(true), generation = useRef(0);
@@ -38,6 +44,7 @@ export function LocationPicker({ available, pin, savedPoint, onConfirm, manualId
   }, [available, search, searching]);
 
   const locate = () => {
+    setResolvedPoint(null);
     if (!navigator.geolocation) { setMessage("Perangkat ini belum mendukung lokasi. Masukkan alamat manual."); return; }
     const current = ++generation.current;
     setBusy(true); setMessage(""); setCandidate(null); setPreview(""); onConfirm(null);
@@ -59,6 +66,7 @@ export function LocationPicker({ available, pin, savedPoint, onConfirm, manualId
     }, { enableHighAccuracy: true, timeout: 8000, maximumAge: 0 });
   };
   const choose = async (suggestion: Suggestion) => {
+    setResolvedPoint(null);
     const current = ++generation.current; setBusy(true); setSearching(false); setSuggestions([]); setCandidate(null); setPreview(""); onConfirm(null);
     try {
       const result = await customerRequest<Selection | null>("/api/locations/details", "POST", { placeId: suggestion.id, sessionToken: sessionToken.current });
@@ -69,20 +77,39 @@ export function LocationPicker({ available, pin, savedPoint, onConfirm, manualId
     finally { sessionToken.current = null; if (active.current && current === generation.current) setBusy(false); }
   };
   const manual = () => {
+    setResolvedPoint(null);
     generation.current++; setBusy(false); setSearching(false); setSuggestions([]); setCandidate(null); setPreview(""); onConfirm(null);
     document.getElementById(manualId)?.focus();
   };
   const moved = (point: { latitude: number; longitude: number }) => {
+    setResolvedPoint(null);
     generation.current++; setBusy(false); setCandidate({ latitude: point.latitude, longitude: point.longitude, source: "map" }); setPreview(""); setMessage(""); onConfirm(null);
   };
   const confirm = async () => {
     if (!candidate || !available) return;
+    if (resolvedPoint) {
+      setResolvedPoint(null);
+      if (Date.now() < resolvedPoint.proofDeadline) {
+        onConfirm(resolvedPoint.pin, resolvedPoint.selection, resolvedPoint.proofDeadline);
+        setCandidate(null); setPreview(""); setMessage("");
+        return;
+      }
+    }
     const current = ++generation.current; setBusy(true); setMessage("");
     const proofDeadline = Date.now() + DELIVERY_PIN_PROOF_TTL_MS;
     try {
       const proof = await customerRequest<{ validationToken: string; selection?: Selection }>("/api/locations/confirm", "POST", { latitude: candidate.latitude, longitude: candidate.longitude });
       if (!active.current || current !== generation.current) return;
-      onConfirm({ ...candidate, confirmed: true, validationToken: proof.validationToken }, proof.selection, proofDeadline); setCandidate(null); setPreview("");
+      const selection = proof.selection;
+      if (selection && (selection.latitude !== candidate.latitude || selection.longitude !== candidate.longitude)) {
+        const adjusted: Candidate = { latitude: selection.latitude, longitude: selection.longitude, source: "map" };
+        setCandidate(adjusted);
+        setPreview(selection.label);
+        setResolvedPoint({ pin: { ...adjusted, confirmed: true, validationToken: proof.validationToken }, selection, proofDeadline });
+        setMessage("Alamat yang ditemukan memiliki titik berbeda. Periksa dan konfirmasi titik alamat.");
+        return;
+      }
+      onConfirm({ ...candidate, confirmed: true, validationToken: proof.validationToken }, selection, proofDeadline); setCandidate(null); setPreview("");
     } catch (error) { if (active.current && current === generation.current) setMessage(locationFailure(error, "Titik belum dapat dikonfirmasi. Pilih titik lain atau gunakan alamat manual.")); }
     finally { if (active.current && current === generation.current) setBusy(false); }
   };
@@ -107,7 +134,7 @@ export function LocationPicker({ available, pin, savedPoint, onConfirm, manualId
     {candidate && <>
       {available && <DeliveryMap point={candidate} onChange={moved} />}
       {preview && <p className="location-preview">Perkiraan lokasi: {preview}<span className="maps-attribution">Google Maps</span></p>}
-      <button type="button" className="button warm" disabled={!available || busy || (candidate.accuracyMeters ?? 0) > 250} onClick={confirm}>Konfirmasi titik pengiriman</button>
+      <button type="button" className="button warm" disabled={!available || busy || (candidate.accuracyMeters ?? 0) > 250} onClick={confirm}>{resolvedPoint ? "Konfirmasi titik alamat" : "Konfirmasi titik pengiriman"}</button>
     </>}
     {pin && <p role="status">Titik pengiriman sudah dikonfirmasi. <button type="button" className="text-button" onClick={() => moved(pin)}>Ubah titik</button> <button type="button" className="text-button" onClick={manual}>Hapus titik</button></p>}
   </div>;
