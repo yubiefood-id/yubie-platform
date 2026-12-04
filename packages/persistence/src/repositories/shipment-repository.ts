@@ -132,13 +132,19 @@ export class PostgresShipmentRepository {
       await tx`SELECT pg_advisory_xact_lock(hashtext('shipment-pilot-quota'))`;
       let admittedIds: string[] | null = null;
       if (bounds) {
-        const committed = (await tx`SELECT COUNT(*)::int AS bookings, COALESCE(SUM(GREATEST(COALESCE(actual_amount_idr,0),COALESCE(quoted_amount_idr,0))),0)::bigint AS committed
-          FROM shipments WHERE provider_order_id IS NOT NULL`)[0] as { bookings: number; committed: string };
-        const reserved = (await tx`SELECT COUNT(*)::int AS bookings, COALESCE(SUM(COALESCE(s.quoted_amount_idr,0)),0)::bigint AS committed
-          FROM shipments s WHERE s.provider_order_id IS NULL AND s.status IN ('ready','booking_pending','booking_unknown')
-            AND EXISTS (SELECT 1 FROM shipment_dispatch_intents i WHERE i.shipment_id=s.id AND i.state IN ('leased','dispatched','unknown'))`)[0] as { bookings: number; committed: string };
-        let slots = bounds.maxBookings - Number(committed.bookings) - Number(reserved.bookings);
-        let budgetLeft = bounds.budgetIdr - Number(committed.committed) - Number(reserved.committed);
+        // One READ COMMITTED statement snapshot must count both states.
+        // Booking completion can commit between separate SELECTs despite the
+        // claim advisory lock, making a reserved shipment disappear from usage.
+        const usage = (await tx`SELECT COUNT(*)::int AS bookings,
+          COALESCE(SUM(CASE WHEN s.provider_order_id IS NOT NULL
+            THEN GREATEST(COALESCE(s.actual_amount_idr,0),COALESCE(s.quoted_amount_idr,0))
+            ELSE COALESCE(s.quoted_amount_idr,0) END),0)::bigint AS committed
+          FROM shipments s
+          WHERE s.provider_order_id IS NOT NULL
+            OR (s.provider_order_id IS NULL AND s.status IN ('ready','booking_pending','booking_unknown')
+              AND EXISTS (SELECT 1 FROM shipment_dispatch_intents i WHERE i.shipment_id=s.id AND i.state IN ('leased','dispatched','unknown')))`)[0] as { bookings: number; committed: string };
+        let slots = bounds.maxBookings - Number(usage.bookings);
+        let budgetLeft = bounds.budgetIdr - Number(usage.committed);
         const candidates = (await tx`SELECT i.id, s.quoted_amount_idr
           FROM shipment_dispatch_intents i JOIN shipments s ON s.id=i.shipment_id
           WHERE (i.state='pending' OR (i.state='leased' AND i.lease_expires_at<${now}::timestamptz)) AND s.status IN ('ready','booking_pending')

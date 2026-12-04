@@ -156,6 +156,46 @@ test("P0-A concurrent workers never exceed the hard maximum", { skip: !process.e
   } finally { globalThis.fetch = originalFetch; restore(); await cleanup(); }
 });
 
+// Force the reserved -> committed transition after the usage snapshot returns.
+// With the old two-SELECT implementation this loses a booking between snapshots.
+test("P0-A quota snapshot counts a reservation that commits during admission", { skip: !process.env.DATABASE_URL }, async () => {
+  const { db, cleanup } = await ephemeral();
+  try {
+    await seedBase(db);
+    const repo = new persistence.PostgresShipmentRepository(db);
+    for (let i = 1; i <= 2; i += 1) {
+      const orderId = `ord_snapshot_${i}`;
+      await seedOrder(db, orderId);
+      await repo.ensureForPaidOrder({ orderId, checkoutRef: "ref_" + orderId, shipping: { policy: "courier", amount: 20000, quoteId: `sq_${orderId}` }, currency: "IDR" }, NOW());
+      await pack(db, orderId);
+    }
+    const bounds = { maxBookings: 1, budgetIdr: 20000 };
+    const first = await repo.claimDispatchIntents(1, NOW(), 60000, bounds);
+    assert.equal(first.length, 1);
+    let transitioned = false;
+    const wrapped = { ...db, client: { begin: fn => db.client.begin(tx => fn(async (strings, ...values) => {
+      const rows = await tx(strings, ...values);
+      const statement = strings.join("?");
+      if (!transitioned && statement.includes("FROM shipments") && statement.includes("COUNT(*)") && statement.includes("provider_order_id IS NOT NULL")) {
+        transitioned = true;
+        const lease = first[0];
+        await repo.recordBookingAccepted({
+          intentId: lease.intentId, shipmentId: lease.shipmentId, orderId: lease.orderId,
+          providerOrderId: "bs_snapshot", referenceId: lease.referenceId,
+          priceIdr: 20000, waybillId: null, trackingId: null, trackingUrl: null,
+          courierCompany: "JNE", courierType: "reg", rawStatus: "confirmed",
+        }, NOW());
+      }
+      return rows;
+    })) } };
+    const second = await new persistence.PostgresShipmentRepository(wrapped).claimDispatchIntents(1, NOW(), 60000, bounds);
+    assert.equal(transitioned, true, "test must exercise the transition at the usage query");
+    assert.equal(second.length, 0, "committed and reserved usage cannot disappear between snapshots");
+    assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM shipments WHERE provider_order_id IS NOT NULL`)[0].n, 1);
+    assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM shipment_dispatch_intents WHERE state='pending'`)[0].n, 1);
+  } finally { await cleanup(); }
+});
+
 test("P0-A ambiguous outcome holds quota until reconciled", { skip: !process.env.DATABASE_URL }, async () => {
   const { db, cleanup } = await ephemeral();
   const restore = setEnv({ SHIPPING_EXECUTION_MODE: "pilot", SHIPPING_PILOT_MAX_BOOKINGS: "1", SHIPPING_PILOT_BUDGET_IDR: "1000000" });
