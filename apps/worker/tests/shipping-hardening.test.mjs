@@ -181,8 +181,8 @@ test("P0-A concurrent workers never exceed the hard maximum", { skip: !process.e
   } finally { globalThis.fetch = originalFetch; restore(); await cleanup(); }
 });
 
-// Force the reserved -> committed transition after the usage snapshot returns.
-// With the old two-SELECT implementation this loses a booking between snapshots.
+// Start acceptance after the quota snapshot, but await it only after admission
+// commits: acceptance and admission must serialize on the same advisory lock.
 test("P0-A quota snapshot counts a reservation that commits during admission", { skip: !process.env.DATABASE_URL }, async () => {
   const { db, cleanup } = await ephemeral();
   try {
@@ -198,13 +198,14 @@ test("P0-A quota snapshot counts a reservation that commits during admission", {
     const first = await repo.claimDispatchIntents(1, NOW(), 60000, bounds);
     assert.equal(first.length, 1);
     let transitioned = false;
+    let acceptance;
     const wrapped = { ...db, client: { begin: fn => db.client.begin(tx => fn(async (strings, ...values) => {
       const rows = await tx(strings, ...values);
       const statement = strings.join("?");
       if (!transitioned && statement.includes("FROM shipments") && statement.includes("COUNT(*)") && statement.includes("provider_order_id IS NOT NULL")) {
         transitioned = true;
         const lease = first[0];
-        await repo.recordBookingAccepted({
+        acceptance = repo.recordBookingAccepted({
           intentId: lease.intentId, shipmentId: lease.shipmentId, orderId: lease.orderId,
           providerOrderId: "bs_snapshot", referenceId: lease.referenceId,
           priceIdr: 20000, waybillId: null, trackingId: null, trackingUrl: null,
@@ -214,6 +215,7 @@ test("P0-A quota snapshot counts a reservation that commits during admission", {
       return rows;
     })) } };
     const second = await new persistence.PostgresShipmentRepository(wrapped).claimDispatchIntents(1, NOW(), 60000, bounds);
+    await acceptance;
     assert.equal(transitioned, true, "test must exercise the transition at the usage query");
     assert.equal(second.length, 0, "committed and reserved usage cannot disappear between snapshots");
     assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM shipments WHERE provider_order_id IS NOT NULL`)[0].n, 1);
@@ -516,5 +518,94 @@ test("pilot usage retains legacy commitments and pauses new admission when histo
     await db.client`UPDATE shipments SET actual_amount_idr=1000 WHERE id='shp_pilot_unknown'`;
     assert.equal((await repo.claimDispatchIntents(1, NOW(), 60000, bounds)).length, 0);
     assert.equal((await repo.claimDispatchIntents(1, NOW(), 60000, { ...bounds, budgetIdr: 61000 })).length, 1);
+  } finally { await cleanup(); }
+});
+
+
+// Hold a quota writer inside its transaction after the write. A competing
+// admission must take the same lock before reading the updated usage.
+async function quotaWriterRace(db, write, claim) {
+  let locked = false;
+  let signalWritten, releaseWriter, signalClaim;
+  const written = new Promise(resolve => { signalWritten = resolve; });
+  const release = new Promise(resolve => { releaseWriter = resolve; });
+  const claimStarted = new Promise(resolve => { signalClaim = resolve; });
+  const writerDb = { ...db, client: { begin: fn => db.client.begin(tx => fn(async (strings, ...values) => {
+    const rows = await tx(strings, ...values);
+    const sql = strings.join("?");
+    if (sql.includes("pg_advisory_xact_lock") && sql.includes("shipment-pilot-quota")) locked = true;
+    if (sql.includes("UPDATE shipments SET") && sql.includes("actual_amount_idr=")) {
+      signalWritten();
+      await release;
+    }
+    return rows;
+  })) } };
+  const claimDb = { ...db, client: { begin: fn => db.client.begin(tx => fn(async (strings, ...values) => {
+    if (strings.join("?").includes("pg_advisory_xact_lock")) signalClaim();
+    return tx(strings, ...values);
+  })) } };
+  const writer = write(new persistence.PostgresShipmentRepository(writerDb));
+  let reader;
+  try {
+    await Promise.race([written, writer.then(() => { throw new Error("writer finished without transaction barrier"); })]);
+    assert.equal(locked, true, "quota-increasing write must acquire the admission lock");
+    reader = claim(new persistence.PostgresShipmentRepository(claimDb));
+    await Promise.race([claimStarted, reader.then(() => { throw new Error("claim finished without admission lock"); })]);
+    releaseWriter();
+    await writer;
+    return await reader;
+  } finally {
+    releaseWriter();
+    await Promise.allSettled([writer, ...(reader ? [reader] : [])]);
+  }
+}
+
+test("pilot admission serializes higher actual booking acceptance and price adjustments", { skip: !process.env.DATABASE_URL }, async () => {
+  const { db, cleanup } = await ephemeral();
+  try {
+    await seedBase(db);
+    const repo = new persistence.PostgresShipmentRepository(db);
+    for (const orderId of ["pilot_price_first", "pilot_price_next"]) {
+      await seedOrder(db, orderId);
+      await repo.ensureForPaidOrder({ orderId, checkoutRef: "ref_" + orderId, shipping: { policy: "courier", amount: 20000, quoteId: "sq_" + orderId }, currency: "IDR" }, NOW());
+      await pack(db, orderId);
+    }
+    const [lease] = await repo.claimDispatchIntents(1, NOW(), 60000, { maxBookings: 3, budgetIdr: 20000 });
+    assert.ok(lease);
+    const bounds = { maxBookings: 3, budgetIdr: 50000 };
+    const claim = r => r.claimDispatchIntents(1, NOW(), 60000, bounds);
+    const accepted = await quotaWriterRace(db, r => r.recordBookingAccepted({
+      intentId: lease.intentId, shipmentId: lease.shipmentId, orderId: lease.orderId,
+      providerOrderId: "bs_pilot_price", referenceId: lease.referenceId,
+      priceIdr: 40000, waybillId: null, trackingId: null, trackingUrl: null,
+      courierCompany: "JNE", courierType: "reg", rawStatus: "confirmed",
+    }, NOW()), claim);
+    assert.equal(accepted.length, 0, "known Rp40000 actual leaves insufficient budget");
+    const adjusted = await quotaWriterRace(db, r => r.recordPriceChange({
+      providerOrderId: "bs_pilot_price", priceIdr: 45000, shippingFeeIdr: null, occurredAt: NOW(),
+    }, NOW()), claim);
+    assert.equal(adjusted.length, 0);
+    const row = (await db.client`SELECT actual_amount_idr FROM shipments WHERE id=${lease.shipmentId}`)[0];
+    assert.equal(Number(row.actual_amount_idr), 45000);
+    const events = await db.client`SELECT kind, amount_idr FROM shipment_finance_events WHERE shipment_id=${lease.shipmentId}`;
+    assert.equal(Number(events.find(e => e.kind === "provider_booked").amount_idr), 40000);
+    assert.equal(Number(events.find(e => e.kind === "price_adjustment").amount_idr), 45000);
+    const order = (await db.client`SELECT shipping_amount, grand_total_amount FROM orders WHERE id=${lease.orderId}`)[0];
+    assert.equal(Number(order.shipping_amount), 20000);
+    assert.equal(Number(order.grand_total_amount), 90000);
+  } finally { await cleanup(); }
+});
+
+test("pilot admission rejects zero provider cost even with a positive customer charge", { skip: !process.env.DATABASE_URL }, async () => {
+  const { db, cleanup } = await ephemeral();
+  try {
+    await seedBase(db);
+    const repo = new persistence.PostgresShipmentRepository(db);
+    const shipping = { policy: "courier", amount: 20000, quoteId: "sq_pilot_zero_cost" };
+    await seedOrder(db, "pilot_zero_cost", { shipping });
+    await repo.ensureForPaidOrder({ orderId: "pilot_zero_cost", checkoutRef: "ref_pilot_zero_cost", shipping, currency: "IDR" }, NOW());
+    await pack(db, "pilot_zero_cost");
+    await db.client`UPDATE shipping_quotes SET provider_amount_idr=0 WHERE id='sq_pilot_zero_cost'`;
+    assert.equal((await repo.claimDispatchIntents(1, NOW(), 60000, { maxBookings: 3, budgetIdr: 50000 })).length, 0);
   } finally { await cleanup(); }
 });
