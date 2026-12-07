@@ -155,7 +155,7 @@ export class PostgresShipmentRepository {
         const candidates = (await tx`SELECT i.id,
             GREATEST(COALESCE(s.actual_amount_idr,0),COALESCE(s.quoted_amount_idr,0),q.provider_amount_idr) AS cost_idr
           FROM shipment_dispatch_intents i JOIN shipments s ON s.id=i.shipment_id
-          JOIN shipping_quotes q ON q.id=s.quote_id AND q.order_id=s.order_id AND q.status='consumed'
+          JOIN shipping_quotes q ON q.id=s.quote_id AND q.order_id=s.order_id AND q.status='consumed' AND q.provider_amount_idr>0
           WHERE (i.state='pending' OR (i.state='leased' AND i.lease_expires_at<${now}::timestamptz))
             AND s.status IN ('ready','booking_pending') AND s.provider_order_id IS NULL
           ORDER BY i.created_at FOR UPDATE OF i SKIP LOCKED`) as unknown as Array<{ id: string; cost_idr: number }>;
@@ -212,6 +212,8 @@ export class PostgresShipmentRepository {
    */
   async recordBookingAccepted(input: { intentId: string; shipmentId: string; orderId: string; providerOrderId: string; referenceId: string; priceIdr: number | null; waybillId: string | null; trackingId: string | null; trackingUrl: string | null; courierCompany: string | null; courierType: string | null; rawStatus: string | null }, now: string): Promise<void> {
     await this.database.client.begin(async tx => {
+      // Publish actual provider cost under the same lock as pilot admission.
+      await tx`SELECT pg_advisory_xact_lock(hashtext('shipment-pilot-quota'))`;
       await tx`UPDATE shipments SET status='booked', provider_order_id=${input.providerOrderId}, courier_company=COALESCE(${input.courierCompany},courier_company), courier_service=COALESCE(courier_service,${input.courierCompany}), courier_type=COALESCE(courier_type,${input.courierType}), waybill_id=COALESCE(${input.waybillId},waybill_id), tracking_id=COALESCE(${input.trackingId},tracking_id), tracking_url=COALESCE(${input.trackingUrl},tracking_url), actual_amount_idr=COALESCE(${input.priceIdr},actual_amount_idr), latest_provider_status=${input.rawStatus}, version=version+1, updated_at=${now}::timestamptz WHERE id=${input.shipmentId} AND status IN ('booking_pending','booking_unknown','ready')`;
       await tx`UPDATE shipment_dispatch_intents SET state='complete', updated_at=${now}::timestamptz WHERE id=${input.intentId}`;
       await tx`INSERT INTO shipment_pilot_ledger (id, shipment_id, reference_id, state, amount_idr, created_at, updated_at)
