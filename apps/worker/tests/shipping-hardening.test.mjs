@@ -449,3 +449,72 @@ test("pilot reclaim preserves the existing expired lease reservation at its cap"
     assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM shipment_dispatch_intents WHERE state='pending'`)[0].n, 1);
   } finally { await cleanup(); }
 });
+
+
+
+test("pilot usage combines paid and subsidized provider quotes, not mutable order JSON or lower actual cost", { skip: !process.env.DATABASE_URL }, async () => {
+  const { db, cleanup } = await ephemeral();
+  try {
+    await seedBase(db);
+    const repo = new persistence.PostgresShipmentRepository(db);
+    const paid = { policy: "courier", amount: 20000, quoteId: "sq_pilot_mixed_paid" };
+    await seedOrder(db, "pilot_mixed_paid", { shipping: paid });
+    await repo.ensureForPaidOrder({ orderId: "pilot_mixed_paid", checkoutRef: "ref_pilot_mixed_paid", shipping: paid, currency: "IDR" }, NOW());
+    await pack(db, "pilot_mixed_paid");
+    const [lease] = await repo.claimDispatchIntents(1, NOW(), 60000, { maxBookings: 3, budgetIdr: 20000 });
+    assert.ok(lease);
+    await repo.recordBookingAccepted({
+      intentId: lease.intentId, shipmentId: lease.shipmentId, orderId: lease.orderId,
+      providerOrderId: "bs_pilot_mixed_paid", referenceId: lease.referenceId,
+      priceIdr: 1000, waybillId: null, trackingId: null, trackingUrl: null,
+      courierCompany: "JNE", courierType: "reg", rawStatus: "confirmed",
+    }, NOW());
+    const free = { policy: "free_promotional", amount: 0, quoteId: "sq_pilot_mixed_free", providerAmountIdr: 1000, subsidyAmountIdr: 1000 };
+    await seedOrder(db, "pilot_mixed_free", { shipping: free, quotePrice: 18000 });
+    await db.client`UPDATE orders SET shipping_jsonb=shipping_jsonb || '{"providerAmountIdr":1000,"subsidyAmountIdr":1000}'::jsonb WHERE id='pilot_mixed_free'`;
+    await repo.ensureForPaidOrder({ orderId: "pilot_mixed_free", checkoutRef: "ref_pilot_mixed_free", shipping: free, currency: "IDR" }, NOW());
+    await pack(db, "pilot_mixed_free");
+    assert.equal((await repo.claimDispatchIntents(1, NOW(), 60000, { maxBookings: 3, budgetIdr: 37000 })).length, 0);
+    const admitted = await repo.claimDispatchIntents(1, NOW(), 60000, { maxBookings: 3, budgetIdr: 38000 });
+    assert.equal(admitted.length, 1);
+    assert.equal(admitted[0].orderId, "pilot_mixed_free");
+  } finally { await cleanup(); }
+});
+
+test("pilot admission fails closed for missing, unconsumed and wrong-order quotes", { skip: !process.env.DATABASE_URL }, async () => {
+  const { db, cleanup } = await ephemeral();
+  try {
+    await seedBase(db);
+    const repo = new persistence.PostgresShipmentRepository(db);
+    for (const orderId of ["pilot_q_missing", "pilot_q_unconsumed", "pilot_q_wrong"]) {
+      await seedOrder(db, orderId);
+      await repo.ensureForPaidOrder({ orderId, checkoutRef: "ref_" + orderId, shipping: { policy: "courier", amount: 20000, quoteId: "sq_" + orderId }, currency: "IDR" }, NOW());
+      await pack(db, orderId);
+    }
+    await db.client`UPDATE shipments SET quote_id=NULL WHERE order_id='pilot_q_missing'`;
+    await db.client`UPDATE shipping_quotes SET status='quoted',consumed_at=NULL,order_id=NULL WHERE id='sq_pilot_q_unconsumed'`;
+    await db.client`UPDATE shipments SET quote_id='sq_pilot_q_missing' WHERE order_id='pilot_q_wrong'`;
+    const leases = await repo.claimDispatchIntents(5, NOW(), 60000, { maxBookings: 5, budgetIdr: 1000000 });
+    assert.equal(leases.length, 0);
+    assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM shipment_dispatch_intents WHERE state='pending'`)[0].n, 3);
+  } finally { await cleanup(); }
+});
+
+test("pilot usage retains legacy commitments and pauses new admission when historical cost is unknown", { skip: !process.env.DATABASE_URL }, async () => {
+  const { db, cleanup } = await ephemeral();
+  try {
+    await seedBase(db);
+    const repo = new persistence.PostgresShipmentRepository(db);
+    await seedCommittedBooking(db, "pilot_legacy", "shp_pilot_legacy", { quoted: 40000, actual: 1000 });
+    await seedCommittedBooking(db, "pilot_unknown", "shp_pilot_unknown", { quoted: 0, actual: null });
+    await seedOrder(db, "pilot_legacy_next");
+    await repo.ensureForPaidOrder({ orderId: "pilot_legacy_next", checkoutRef: "ref_pilot_legacy_next", shipping: { policy: "courier", amount: 20000, quoteId: "sq_pilot_legacy_next" }, currency: "IDR" }, NOW());
+    await pack(db, "pilot_legacy_next");
+    const bounds = { maxBookings: 5, budgetIdr: 60000 };
+    assert.equal((await repo.claimDispatchIntents(1, NOW(), 60000, bounds)).length, 0);
+    // Supply a synthetic known historical cost; the legacy Rp40000 quote still counts.
+    await db.client`UPDATE shipments SET actual_amount_idr=1000 WHERE id='shp_pilot_unknown'`;
+    assert.equal((await repo.claimDispatchIntents(1, NOW(), 60000, bounds)).length, 0);
+    assert.equal((await repo.claimDispatchIntents(1, NOW(), 60000, { ...bounds, budgetIdr: 61000 })).length, 1);
+  } finally { await cleanup(); }
+});
