@@ -135,28 +135,38 @@ export class PostgresShipmentRepository {
         // One READ COMMITTED statement snapshot must count both states.
         // Booking completion can commit between separate SELECTs despite the
         // claim advisory lock, making a reserved shipment disappear from usage.
-        const usage = (await tx`SELECT COUNT(*)::int AS bookings,
-          COALESCE(SUM(CASE WHEN s.provider_order_id IS NOT NULL
-            THEN GREATEST(COALESCE(s.actual_amount_idr,0),COALESCE(s.quoted_amount_idr,0))
-            ELSE COALESCE(s.quoted_amount_idr,0) END),0)::bigint AS committed
+        const usage = (await tx`WITH usage AS (
+          SELECT CASE
+            WHEN q.id IS NOT NULL THEN GREATEST(COALESCE(s.actual_amount_idr,0),COALESCE(s.quoted_amount_idr,0),q.provider_amount_idr)
+            WHEN s.quote_id IS NULL THEN GREATEST(COALESCE(s.actual_amount_idr,0),COALESCE(s.quoted_amount_idr,0))
+            ELSE NULL END AS cost_idr
           FROM shipments s
+          LEFT JOIN shipping_quotes q ON q.id=s.quote_id AND q.order_id=s.order_id AND q.status='consumed'
           WHERE s.provider_order_id IS NOT NULL
             OR (s.provider_order_id IS NULL AND s.status IN ('ready','booking_pending','booking_unknown')
-              AND EXISTS (SELECT 1 FROM shipment_dispatch_intents i WHERE i.shipment_id=s.id AND i.state IN ('leased','dispatched','unknown')))`)[0] as { bookings: number; committed: string };
+              AND EXISTS (SELECT 1 FROM shipment_dispatch_intents i WHERE i.shipment_id=s.id AND i.state IN ('leased','dispatched','unknown'))))
+          SELECT COUNT(*)::int AS bookings,
+            COALESCE(SUM(CASE WHEN cost_idr > 0 THEN cost_idr ELSE ${bounds.budgetIdr} END),0)::bigint AS committed
+          FROM usage`)[0] as { bookings: number; committed: string };
         let slots = bounds.maxBookings - Number(usage.bookings);
         let budgetLeft = bounds.budgetIdr - Number(usage.committed);
-        const candidates = (await tx`SELECT i.id, s.quoted_amount_idr
+        // New pilot admissions require the authoritative consumed quote. The
+        // customer's charge can be zero; never reserve zero for unknown cost.
+        const candidates = (await tx`SELECT i.id,
+            GREATEST(COALESCE(s.actual_amount_idr,0),COALESCE(s.quoted_amount_idr,0),q.provider_amount_idr) AS cost_idr
           FROM shipment_dispatch_intents i JOIN shipments s ON s.id=i.shipment_id
-          WHERE (i.state='pending' OR (i.state='leased' AND i.lease_expires_at<${now}::timestamptz)) AND s.status IN ('ready','booking_pending')
-          ORDER BY i.created_at FOR UPDATE OF i SKIP LOCKED`) as unknown as Array<{ id: string; quoted_amount_idr: number | null }>;
+          JOIN shipping_quotes q ON q.id=s.quote_id AND q.order_id=s.order_id AND q.status='consumed'
+          WHERE (i.state='pending' OR (i.state='leased' AND i.lease_expires_at<${now}::timestamptz))
+            AND s.status IN ('ready','booking_pending') AND s.provider_order_id IS NULL
+          ORDER BY i.created_at FOR UPDATE OF i SKIP LOCKED`) as unknown as Array<{ id: string; cost_idr: number }>;
         admittedIds = [];
         for (const candidate of candidates) {
           if (admittedIds.length >= limit || slots <= 0) break;
-          const quoted = candidate.quoted_amount_idr === null ? null : Number(candidate.quoted_amount_idr);
-          if (quoted === null || quoted > budgetLeft) continue;
+          const cost = Number(candidate.cost_idr);
+          if (!Number.isSafeInteger(cost) || cost <= 0 || cost > budgetLeft) continue;
           admittedIds.push(candidate.id);
           slots -= 1;
-          budgetLeft -= quoted;
+          budgetLeft -= cost;
         }
         if (admittedIds.length === 0) return [];
       }
@@ -247,12 +257,17 @@ export class PostgresShipmentRepository {
 
   /** Provider price change: Yubie expense/review event; the customer total never moves. */
   async recordPriceChange(input: { providerOrderId: string; priceIdr: number; shippingFeeIdr: number | null; occurredAt: string }, now: string): Promise<void> {
-    const rows = await this.database.db.execute(sql`SELECT id,order_id,quoted_amount_idr,actual_amount_idr FROM shipments WHERE provider_order_id=${input.providerOrderId}`);
-    const row = rows[0] as { id: string; order_id: string; quoted_amount_idr: number | null; actual_amount_idr: number | null } | undefined;
-    if (!row) return;
-    await this.database.db.execute(sql`UPDATE shipments SET actual_amount_idr=${input.priceIdr}, version=version+1, updated_at=${now}::timestamptz WHERE id=${row.id}`);
-    await this.database.db.execute(sql`INSERT INTO shipment_finance_events (id,shipment_id,order_id,kind,amount_idr,currency,provider_ref,snapshot,created_at)
-      VALUES (${`fin_${sqlFraction(row.id)}_price_${Date.parse(input.occurredAt)}`},${row.id},${row.order_id},'price_adjustment',${input.priceIdr},'IDR',${input.providerOrderId},${JSON.stringify({ shippingFeeIdr: input.shippingFeeIdr, quotedAmountIdr: row.quoted_amount_idr, previousActualIdr: row.actual_amount_idr })}::jsonb,${now}::timestamptz) ON CONFLICT DO NOTHING`);
+    // Serialize known price adjustments with pilot admission; keep the
+    // provider amount and its finance event in the same transaction.
+    await this.database.client.begin(async tx => {
+      await tx`SELECT pg_advisory_xact_lock(hashtext('shipment-pilot-quota'))`;
+      const rows = await tx`SELECT id,order_id,quoted_amount_idr,actual_amount_idr FROM shipments WHERE provider_order_id=${input.providerOrderId} FOR UPDATE`;
+      const row = rows[0] as unknown as { id: string; order_id: string; quoted_amount_idr: number | null; actual_amount_idr: number | null } | undefined;
+      if (!row) return;
+      await tx`UPDATE shipments SET actual_amount_idr=${input.priceIdr}, version=version+1, updated_at=${now}::timestamptz WHERE id=${row.id}`;
+      await tx`INSERT INTO shipment_finance_events (id,shipment_id,order_id,kind,amount_idr,currency,provider_ref,snapshot,created_at)
+        VALUES (${`fin_${sqlFraction(row.id)}_price_${Date.parse(input.occurredAt)}`},${row.id},${row.order_id},'price_adjustment',${input.priceIdr},'IDR',${input.providerOrderId},${JSON.stringify({ shippingFeeIdr: input.shippingFeeIdr, quotedAmountIdr: row.quoted_amount_idr, previousActualIdr: row.actual_amount_idr })}::jsonb,${now}::timestamptz) ON CONFLICT DO NOTHING`;
+    });
   }
 
   /** Exceptional provider statuses (cancelled/lost/returned): guarded by the domain transition map. */
