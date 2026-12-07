@@ -399,3 +399,53 @@ test("P0-C historic plain-free order stays manual (no backfill)", { skip: !proce
     assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM shipments`)[0].n, 0);
   } finally { restore(); await cleanup(); }
 });
+
+
+
+// Release-review P1 regressions. Use disposable PostgreSQL and the repository
+// admission boundary directly; no provider calls or real transactions.
+test("pilot admission reserves provider cost for subsidized shipments, not customer charge", { skip: !process.env.DATABASE_URL }, async () => {
+  const { db, cleanup } = await ephemeral();
+  try {
+    await seedBase(db);
+    const repo = new persistence.PostgresShipmentRepository(db);
+    for (const orderId of ["pilot_free_a", "pilot_free_b"]) {
+      const shipping = { policy: "free_promotional", amount: 0, quoteId: "sq_" + orderId, providerAmountIdr: 18000, subsidyAmountIdr: 18000 };
+      await seedOrder(db, orderId, { shipping, quotePrice: 18000 });
+      await repo.ensureForPaidOrder({ orderId, checkoutRef: "ref_" + orderId, shipping, currency: "IDR" }, NOW());
+      await pack(db, orderId);
+    }
+    const tooSmall = await repo.claimDispatchIntents(5, NOW(), 60000, { maxBookings: 5, budgetIdr: 17000 });
+    assert.equal(tooSmall.length, 0, "provider quote exceeds budget despite Rp0 customer shipping");
+    const admitted = await repo.claimDispatchIntents(5, NOW(), 60000, { maxBookings: 5, budgetIdr: 30000 });
+    assert.equal(admitted.length, 1, "two Rp18000 provider quotes cannot fit Rp30000");
+    const remaining = await repo.claimDispatchIntents(5, NOW(), 60000, { maxBookings: 5, budgetIdr: 30000 });
+    assert.equal(remaining.length, 0, "already reserved provider cost must count in subsequent claims");
+    const charges = await db.client`SELECT shipping_amount FROM orders ORDER BY id`;
+    assert.deepEqual(charges.map(row => Number(row.shipping_amount)), [0, 0], "customer price remains unchanged");
+  } finally { await cleanup(); }
+});
+
+test("pilot reclaim preserves the existing expired lease reservation at its cap", { skip: !process.env.DATABASE_URL }, async () => {
+  const { db, cleanup } = await ephemeral();
+  try {
+    await seedBase(db);
+    const repo = new persistence.PostgresShipmentRepository(db);
+    for (const orderId of ["pilot_lease_a", "pilot_lease_b"]) {
+      await seedOrder(db, orderId);
+      await repo.ensureForPaidOrder({ orderId, checkoutRef: "ref_" + orderId, shipping: { policy: "courier", amount: 20000, quoteId: "sq_" + orderId }, currency: "IDR" }, NOW());
+      await pack(db, orderId);
+    }
+    const now = Date.now();
+    const bounds = { maxBookings: 1, budgetIdr: 20000 };
+    const first = await repo.claimDispatchIntents(5, new Date(now).toISOString(), 1000, bounds);
+    assert.equal(first.length, 1);
+    const reclaimed = await repo.claimDispatchIntents(5, new Date(now + 2000).toISOString(), 60000, bounds);
+    assert.equal(reclaimed.length, 1, "an expired lease may recover its existing reservation, not acquire another");
+    assert.equal(reclaimed[0].intentId, first[0].intentId);
+    assert.equal(reclaimed[0].referenceId, first[0].referenceId);
+    assert.equal(reclaimed[0].attempts, first[0].attempts + 1);
+    assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM shipments WHERE status='booking_pending'`)[0].n, 1);
+    assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM shipment_dispatch_intents WHERE state='pending'`)[0].n, 1);
+  } finally { await cleanup(); }
+});
