@@ -257,6 +257,7 @@ export class PostgresOperations implements OperationsPort {
             AND i.reference_id=s.reference_id AND i.state='pending' AND (i.lease_version=2 OR i.attempts=0))
           AND NOT EXISTS (SELECT 1 FROM shipment_dispatch_intents i WHERE i.shipment_id=s.id
             AND (i.state IN ('leased','dispatched','unknown') OR (i.lease_version=1 AND i.state='pending' AND i.attempts>0)))
+          AND NOT EXISTS (SELECT 1 FROM shipment_dispatch_late_observations obs JOIN shipment_dispatch_intents prior ON prior.id=obs.intent_id WHERE prior.shipment_id=s.id)
         RETURNING s.id`;
       need(requeued.length === 1, "CONFLICT", 409, "Dispatch outcome requires reconciliation before requeue");
       await tx`UPDATE shipment_dispatch_intents i SET last_error_code=NULL, updated_at=now()
