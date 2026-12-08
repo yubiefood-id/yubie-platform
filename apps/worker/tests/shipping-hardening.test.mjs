@@ -541,7 +541,10 @@ async function quotaWriterRace(db, write, claim) {
     return rows;
   })) } };
   const claimDb = { ...db, client: { begin: fn => db.client.begin(tx => fn(async (strings, ...values) => {
-    if (strings.join("?").includes("pg_advisory_xact_lock")) signalClaim();
+    if (strings.join("?").includes("pg_advisory_xact_lock")) {
+      const [backend] = await tx`SELECT pg_backend_pid() AS pid`;
+      signalClaim(Number(backend.pid));
+    }
     return tx(strings, ...values);
   })) } };
   const writer = write(new persistence.PostgresShipmentRepository(writerDb));
@@ -550,7 +553,17 @@ async function quotaWriterRace(db, write, claim) {
     await Promise.race([written, writer.then(() => { throw new Error("writer finished without transaction barrier"); })]);
     assert.equal(locked, true, "quota-increasing write must acquire the admission lock");
     reader = claim(new persistence.PostgresShipmentRepository(claimDb));
-    await Promise.race([claimStarted, reader.then(() => { throw new Error("claim finished without admission lock"); })]);
+    const pid = await Promise.race([claimStarted, reader.then(() => { throw new Error("claim finished without admission lock"); })]);
+    // Observe the actual blocked PostgreSQL backend, not merely the JS call.
+    let waiting = false;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const [observed] = await db.client`SELECT EXISTS (
+        SELECT 1 FROM pg_locks WHERE pid=${pid} AND locktype='advisory' AND NOT granted
+      ) AS waiting`;
+      if (observed.waiting) { waiting = true; break; }
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(waiting, true, "reader must wait on the writer's actual PostgreSQL advisory lock");
     releaseWriter();
     await writer;
     return await reader;
@@ -583,8 +596,8 @@ test("pilot admission serializes higher actual booking acceptance and price adju
     assert.equal(accepted.length, 0, "known Rp40000 actual leaves insufficient budget");
     const adjusted = await quotaWriterRace(db, r => r.recordPriceChange({
       providerOrderId: "bs_pilot_price", priceIdr: 45000, shippingFeeIdr: null, occurredAt: NOW(),
-    }, NOW()), claim);
-    assert.equal(adjusted.length, 0);
+    }, NOW()), r => r.claimDispatchIntents(1, NOW(), 60000, { ...bounds, budgetIdr: 60000 }));
+    assert.equal(adjusted.length, 0, "Rp40000 + Rp20000 would fit before repricing, Rp45000 + Rp20000 must not fit afterward");
     const row = (await db.client`SELECT actual_amount_idr FROM shipments WHERE id=${lease.shipmentId}`)[0];
     assert.equal(Number(row.actual_amount_idr), 45000);
     const events = await db.client`SELECT kind, amount_idr FROM shipment_finance_events WHERE shipment_id=${lease.shipmentId}`;
