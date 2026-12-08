@@ -672,6 +672,9 @@ test("fenced dispatch: stale pre-send attempt cannot mark, block or overwrite th
     assert.equal(before.attempts, current.attempts);
     assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM shipment_dispatch_late_observations WHERE intent_id=${old.intentId} AND provider_order_id='bs_stale'`)[0].n, 1);
     assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM shipment_finance_events WHERE shipment_id=${old.shipmentId} AND kind='provider_booked'`)[0].n, 0);
+    assert.equal(await repo.markDispatchSent(current, at(2002)), false, "unmatched late success blocks the current send");
+    await seedReadyDispatch(db, repo, "fence_late_competitor");
+    assert.equal((await repo.claimDispatchIntents(5, at(3000), 60000, { maxBookings: 10, budgetIdr: 1000000 })).length, 0, "unreconciled external expense pauses fresh pilot admissions");
   } finally { await cleanup(); }
 });
 
@@ -700,6 +703,8 @@ test("fenced dispatch: expired marked attempt retains quota and accepts its own 
     assert.equal(booked.status, "booked");
     assert.equal(booked.state, "complete");
     assert.equal(booked.provider_order_id, "bs_late_current");
+    assert.equal(await repo.recordBookingAccepted(syntheticBooking(lease, "bs_late_current"), at(3001)), "stale");
+    assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM shipment_dispatch_late_observations WHERE intent_id=${lease.intentId}`)[0].n, 0, "exact duplicate of accepted evidence does not pause the pilot");
     assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM shipment_pilot_ledger WHERE shipment_id=${lease.shipmentId} AND state='committed'`)[0].n, 1);
     assert.equal((await repo.claimDispatchIntents(5, at(4000), 60000, bounds)).length, 0);
   } finally { await cleanup(); }
@@ -722,5 +727,30 @@ test("fenced dispatch: legacy lease expiry is uncertain rather than automaticall
     assert.equal(row.state, "unknown");
     assert.equal(row.last_error_code, "LEGACY_LEASE_UNCERTAIN");
     assert.equal(await repo.markDispatchSent(lease, at(2001)), false);
+  } finally { await cleanup(); }
+});
+
+
+test("fenced dispatch: packing and both requeue paths preserve unresolved attempts", { skip: !process.env.DATABASE_URL }, async () => {
+  const { db, cleanup } = await ephemeral();
+  try {
+    await seedBase(db);
+    const repo = new persistence.PostgresShipmentRepository(db);
+    await seedReadyDispatch(db, repo, "fence_requeue");
+    const [lease] = await repo.claimDispatchIntents(1, NOW(), 60000);
+    assert.equal(await repo.markDispatchSent(lease, NOW()), true);
+    assert.equal(await repo.recordBookingUnknown({ ...lease, errorCode: "TEST_UNCERTAIN" }, NOW()), "applied");
+    // Simulate an inherited inconsistent held status. Neither current writer
+    // may turn the possibly-sent intent back into a dispatchable one.
+    await db.client`UPDATE shipments SET status='held' WHERE id=${lease.shipmentId}`;
+    await repo.markReadyForDispatch({ orderId: lease.orderId, weightGrams: null, actor: "packer" }, NOW());
+    assert.equal(await repo.requeueHeldShipment({ orderId: lease.orderId, actor: "packer" }, NOW()), false);
+    const ops = new persistence.PostgresOperations(db, { writesEnabled: true, checkoutAdmission: "enabled", environment: "test" });
+    await assert.rejects(() => ops.requeueShipment("packer", "fence-rq", lease.orderId, "TEST_ONLY uncertain outcome"), /reconciliation/);
+    const row = (await db.client`SELECT s.status,i.state,i.attempts FROM shipments s JOIN shipment_dispatch_intents i ON i.shipment_id=s.id WHERE s.id=${lease.shipmentId}`)[0];
+    assert.equal(row.status, "held");
+    assert.equal(row.state, "unknown");
+    assert.equal(row.attempts, lease.attempts);
+    assert.equal((await repo.claimDispatchIntents(1, NOW(), 60000)).length, 0);
   } finally { await cleanup(); }
 });
