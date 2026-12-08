@@ -197,6 +197,7 @@ test("P0-A quota snapshot counts a reservation that commits during admission", {
     const bounds = { maxBookings: 1, budgetIdr: 20000 };
     const first = await repo.claimDispatchIntents(1, NOW(), 60000, bounds);
     assert.equal(first.length, 1);
+    assert.equal(await repo.markDispatchSent(first[0], NOW()), true);
     let transitioned = false;
     let acceptance;
     const wrapped = { ...db, client: { begin: fn => db.client.begin(tx => fn(async (strings, ...values) => {
@@ -207,6 +208,7 @@ test("P0-A quota snapshot counts a reservation that commits during admission", {
         const lease = first[0];
         acceptance = repo.recordBookingAccepted({
           intentId: lease.intentId, shipmentId: lease.shipmentId, orderId: lease.orderId,
+      dispatchGeneration: lease.dispatchGeneration, attempts: lease.attempts,
           providerOrderId: "bs_snapshot", referenceId: lease.referenceId,
           priceIdr: 20000, waybillId: null, trackingId: null, trackingUrl: null,
           courierCompany: "JNE", courierType: "reg", rawStatus: "confirmed",
@@ -442,7 +444,11 @@ test("pilot reclaim preserves the existing expired lease reservation at its cap"
     const bounds = { maxBookings: 1, budgetIdr: 20000 };
     const first = await repo.claimDispatchIntents(5, new Date(now).toISOString(), 1000, bounds);
     assert.equal(first.length, 1);
-    const reclaimed = await repo.claimDispatchIntents(5, new Date(now + 2000).toISOString(), 60000, bounds);
+    const competing = await Promise.all([
+      repo.claimDispatchIntents(5, new Date(now + 2000).toISOString(), 60000, bounds),
+      repo.claimDispatchIntents(5, new Date(now + 2000).toISOString(), 60000, bounds),
+    ]);
+    const reclaimed = competing.flat();
     assert.equal(reclaimed.length, 1, "an expired lease may recover its existing reservation, not acquire another");
     assert.equal(reclaimed[0].intentId, first[0].intentId);
     assert.equal(reclaimed[0].referenceId, first[0].referenceId);
@@ -465,8 +471,10 @@ test("pilot usage combines paid and subsidized provider quotes, not mutable orde
     await pack(db, "pilot_mixed_paid");
     const [lease] = await repo.claimDispatchIntents(1, NOW(), 60000, { maxBookings: 3, budgetIdr: 20000 });
     assert.ok(lease);
+    assert.equal(await repo.markDispatchSent(lease, NOW()), true);
     await repo.recordBookingAccepted({
       intentId: lease.intentId, shipmentId: lease.shipmentId, orderId: lease.orderId,
+      dispatchGeneration: lease.dispatchGeneration, attempts: lease.attempts,
       providerOrderId: "bs_pilot_mixed_paid", referenceId: lease.referenceId,
       priceIdr: 1000, waybillId: null, trackingId: null, trackingUrl: null,
       courierCompany: "JNE", courierType: "reg", rawStatus: "confirmed",
@@ -585,10 +593,12 @@ test("pilot admission serializes higher actual booking acceptance and price adju
     }
     const [lease] = await repo.claimDispatchIntents(1, NOW(), 60000, { maxBookings: 3, budgetIdr: 20000 });
     assert.ok(lease);
+    assert.equal(await repo.markDispatchSent(lease, NOW()), true);
     const bounds = { maxBookings: 3, budgetIdr: 50000 };
     const claim = r => r.claimDispatchIntents(1, NOW(), 60000, bounds);
     const accepted = await quotaWriterRace(db, r => r.recordBookingAccepted({
       intentId: lease.intentId, shipmentId: lease.shipmentId, orderId: lease.orderId,
+      dispatchGeneration: lease.dispatchGeneration, attempts: lease.attempts,
       providerOrderId: "bs_pilot_price", referenceId: lease.referenceId,
       priceIdr: 40000, waybillId: null, trackingId: null, trackingUrl: null,
       courierCompany: "JNE", courierType: "reg", rawStatus: "confirmed",
@@ -620,5 +630,97 @@ test("pilot admission rejects zero provider cost even with a positive customer c
     await pack(db, "pilot_zero_cost");
     await db.client`UPDATE shipping_quotes SET provider_amount_idr=0 WHERE id='sq_pilot_zero_cost'`;
     assert.equal((await repo.claimDispatchIntents(1, NOW(), 60000, { maxBookings: 3, budgetIdr: 50000 })).length, 0);
+  } finally { await cleanup(); }
+});
+
+
+async function seedReadyDispatch(db, repo, orderId) {
+  await seedOrder(db, orderId);
+  await repo.ensureForPaidOrder({ orderId, checkoutRef: "ref_" + orderId, shipping: { policy: "courier", amount: 20000, quoteId: "sq_" + orderId }, currency: "IDR" }, NOW());
+  await pack(db, orderId);
+}
+
+function syntheticBooking(lease, providerOrderId) {
+  return { intentId: lease.intentId, shipmentId: lease.shipmentId, orderId: lease.orderId,
+    dispatchGeneration: lease.dispatchGeneration, attempts: lease.attempts, referenceId: lease.referenceId,
+    providerOrderId, priceIdr: 20000, waybillId: null, trackingId: null, trackingUrl: null,
+    courierCompany: "JNE", courierType: "reg", rawStatus: "confirmed" };
+}
+
+test("fenced dispatch: stale pre-send attempt cannot mark, block or overwrite the recovered lease", { skip: !process.env.DATABASE_URL }, async () => {
+  const { db, cleanup } = await ephemeral();
+  try {
+    await seedBase(db);
+    const repo = new persistence.PostgresShipmentRepository(db);
+    await seedReadyDispatch(db, repo, "fence_stale");
+    const now = Date.now();
+    const at = offset => new Date(now + offset).toISOString();
+    const bounds = { maxBookings: 1, budgetIdr: 20000 };
+    const [old] = await repo.claimDispatchIntents(1, at(0), 1000, bounds);
+    const [current] = await repo.claimDispatchIntents(1, at(2000), 60000, bounds);
+    assert.equal(current.intentId, old.intentId);
+    assert.equal(current.attempts, old.attempts + 1);
+    assert.equal(await repo.markDispatchSent(old, at(2001)), false);
+    assert.equal(await repo.blockDispatch({ ...old, reason: "STALE_TEST" }, at(2001)), "stale");
+    assert.equal(await repo.recordBookingRefused({ ...old, errorCode: "STALE_TEST" }, at(2001)), "stale");
+    assert.equal(await repo.recordBookingUnknown({ ...old, errorCode: "STALE_TEST" }, at(2001)), "stale");
+    assert.equal(await repo.recordBookingAccepted(syntheticBooking(old, "bs_stale"), at(2001)), "stale");
+    const before = (await db.client`SELECT s.status,s.provider_order_id,i.state,i.attempts FROM shipments s JOIN shipment_dispatch_intents i ON i.shipment_id=s.id WHERE s.id=${old.shipmentId}`)[0];
+    assert.equal(before.status, "booking_pending");
+    assert.equal(before.provider_order_id, null);
+    assert.equal(before.state, "leased");
+    assert.equal(before.attempts, current.attempts);
+    assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM shipment_dispatch_late_observations WHERE intent_id=${old.intentId} AND provider_order_id='bs_stale'`)[0].n, 1);
+    assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM shipment_finance_events WHERE shipment_id=${old.shipmentId} AND kind='provider_booked'`)[0].n, 0);
+  } finally { await cleanup(); }
+});
+
+test("fenced dispatch: expired marked attempt retains quota and accepts its own late success", { skip: !process.env.DATABASE_URL }, async () => {
+  const { db, cleanup } = await ephemeral();
+  try {
+    await seedBase(db);
+    const repo = new persistence.PostgresShipmentRepository(db);
+    await seedReadyDispatch(db, repo, "fence_marked");
+    const now = Date.now();
+    const at = offset => new Date(now + offset).toISOString();
+    const bounds = { maxBookings: 1, budgetIdr: 20000 };
+    const [lease] = await repo.claimDispatchIntents(1, at(0), 1000, bounds);
+    assert.equal(await repo.markDispatchSent(lease, at(100)), true);
+    assert.equal(await repo.markDispatchSent(lease, at(200)), false, "only one marker transition");
+    await seedReadyDispatch(db, repo, "fence_competitor");
+    assert.equal((await repo.claimDispatchIntents(5, at(2000), 60000, bounds)).length, 0);
+    const held = (await db.client`SELECT s.status,i.state,i.last_error_code FROM shipments s JOIN shipment_dispatch_intents i ON i.shipment_id=s.id WHERE s.id=${lease.shipmentId}`)[0];
+    assert.equal(held.status, "booking_unknown");
+    assert.equal(held.state, "unknown");
+    assert.equal(held.last_error_code, "DISPATCH_OUTCOME_UNKNOWN");
+    await repo.markReadyForDispatch({ orderId: lease.orderId, weightGrams: null, actor: "packer" }, at(2001));
+    assert.equal(await repo.requeueHeldShipment({ orderId: lease.orderId, actor: "packer" }, at(2001)), false);
+    assert.equal(await repo.recordBookingAccepted(syntheticBooking(lease, "bs_late_current"), at(3000)), "applied");
+    const booked = (await db.client`SELECT s.status,s.provider_order_id,i.state FROM shipments s JOIN shipment_dispatch_intents i ON i.shipment_id=s.id WHERE s.id=${lease.shipmentId}`)[0];
+    assert.equal(booked.status, "booked");
+    assert.equal(booked.state, "complete");
+    assert.equal(booked.provider_order_id, "bs_late_current");
+    assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM shipment_pilot_ledger WHERE shipment_id=${lease.shipmentId} AND state='committed'`)[0].n, 1);
+    assert.equal((await repo.claimDispatchIntents(5, at(4000), 60000, bounds)).length, 0);
+  } finally { await cleanup(); }
+});
+
+test("fenced dispatch: legacy lease expiry is uncertain rather than automatically replayable", { skip: !process.env.DATABASE_URL }, async () => {
+  const { db, cleanup } = await ephemeral();
+  try {
+    await seedBase(db);
+    const repo = new persistence.PostgresShipmentRepository(db);
+    await seedReadyDispatch(db, repo, "fence_legacy");
+    const now = Date.now();
+    const at = offset => new Date(now + offset).toISOString();
+    const bounds = { maxBookings: 1, budgetIdr: 20000 };
+    const [lease] = await repo.claimDispatchIntents(1, at(0), 1000, bounds);
+    await db.client`UPDATE shipment_dispatch_intents SET lease_version=1 WHERE id=${lease.intentId}`;
+    assert.equal((await repo.claimDispatchIntents(1, at(2000), 60000, bounds)).length, 0);
+    const row = (await db.client`SELECT s.status,i.state,i.last_error_code FROM shipments s JOIN shipment_dispatch_intents i ON i.shipment_id=s.id WHERE s.id=${lease.shipmentId}`)[0];
+    assert.equal(row.status, "booking_unknown");
+    assert.equal(row.state, "unknown");
+    assert.equal(row.last_error_code, "LEGACY_LEASE_UNCERTAIN");
+    assert.equal(await repo.markDispatchSent(lease, at(2001)), false);
   } finally { await cleanup(); }
 });
