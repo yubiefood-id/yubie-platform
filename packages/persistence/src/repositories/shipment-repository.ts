@@ -44,11 +44,7 @@ export class PostgresShipmentRepository {
 
   /** Staff packed the physical package: shipment ready + a pending dispatch intent, atomically. */
   async markReadyForDispatch(input: { orderId: string; weightGrams: number | null; actor: string }, now: string): Promise<void> {
-    await this.database.db.execute(sql`UPDATE shipments SET status='ready', weight_grams=COALESCE(${input.weightGrams ?? null},weight_grams), version=version+1, updated_at=${now}::timestamptz WHERE order_id=${input.orderId} AND status IN ('not_ready','failed','held')`);
-    await this.database.db.execute(sql`INSERT INTO shipment_dispatch_intents (id,shipment_id,generation,reference_id,state,attempts,max_attempts,created_at,updated_at)
-      SELECT 'int_' || left(md5(s.id), 12) || '_g' || s.dispatch_generation, s.id, s.dispatch_generation, s.reference_id, 'pending', 0, 5, ${now}::timestamptz, ${now}::timestamptz
-      FROM shipments s WHERE s.order_id=${input.orderId} AND s.status='ready'
-      ON CONFLICT(shipment_id,generation) DO UPDATE SET state='pending', updated_at=EXCLUDED.updated_at`);
+    await this.database.client.begin(tx => markShipmentReadyForDispatchTx(tx, input, now));
   }
 
   /**
@@ -82,27 +78,46 @@ export class PostgresShipmentRepository {
    * append-only audit event. No provider call may have happened for this
    * lease; the operator fixes data and requeues.
    */
-  async blockDispatch(input: { shipmentId: string; intentId: string; orderId: string; reason: string }, now: string): Promise<void> {
-    await this.database.client.begin(async tx => {
-      await tx`UPDATE shipments SET status='held', blocked_reason=${input.reason}, version=version+1, updated_at=${now}::timestamptz WHERE id=${input.shipmentId} AND status IN ('ready','booking_pending')`;
-      await tx`UPDATE shipment_dispatch_intents SET state='pending', last_error_code=${input.reason}, updated_at=${now}::timestamptz WHERE id=${input.intentId}`;
-      // The leased reservation is released: no provider call happened for it.
+  async blockDispatch(input: DispatchFence & { reason: string }, now: string): Promise<"applied" | "stale"> {
+    return await this.database.client.begin(async tx => {
+      await tx`SELECT pg_advisory_xact_lock(hashtext('shipment-pilot-quota'))`;
+      const locked = await tx`SELECT i.id FROM shipment_dispatch_intents i JOIN shipments s ON s.id=i.shipment_id
+        WHERE i.id=${input.intentId} AND i.shipment_id=${input.shipmentId} AND i.generation=${input.dispatchGeneration}
+          AND i.reference_id=${input.referenceId} AND i.attempts=${input.attempts} AND i.lease_version=2
+          AND i.state='leased' AND i.lease_expires_at>${now}::timestamptz
+          AND s.order_id=${input.orderId} AND s.dispatch_generation=i.generation AND s.reference_id=i.reference_id
+          AND s.status='booking_pending' AND s.provider_order_id IS NULL FOR UPDATE OF i,s`;
+      if (!locked.length) return "stale";
+      await tx`UPDATE shipments SET status='held', blocked_reason=${input.reason}, version=version+1, updated_at=${now}::timestamptz WHERE id=${input.shipmentId}`;
+      await tx`UPDATE shipment_dispatch_intents SET state='pending', lease_expires_at=NULL, last_error_code=${input.reason}, updated_at=${now}::timestamptz WHERE id=${input.intentId}`;
       await tx`UPDATE shipment_pilot_ledger SET state='released', updated_at=${now}::timestamptz WHERE shipment_id=${input.shipmentId} AND state='reserved'`;
+      await tx`INSERT INTO audit_events (id, actor, action, resource_type, resource_id, occurred_at)
+        VALUES (${"aud_" + Math.random().toString(36).slice(2, 14)}, 'system:dispatch', 'shipment.dispatch_blocked', 'shipment', ${input.shipmentId}, ${now}::timestamptz)`;
+      return "applied";
     });
-    await this.database.client`INSERT INTO audit_events (id, actor, action, resource_type, resource_id, occurred_at)
-      VALUES (${"aud_" + Math.random().toString(36).slice(2, 14)}, ${"system:dispatch"}, ${"shipment.dispatch_blocked"}, ${"shipment"}, ${input.shipmentId}, ${now}::timestamptz)`;
   }
 
-  /** Operator requeue after fixing the block cause: held -> ready, reason cleared, intent re-armed. */
+  /** Requeue only the current, proven pre-send pending intent. */
   async requeueHeldShipment(input: { orderId: string; actor: string }, now: string): Promise<boolean> {
-    const rows = await this.database.client`UPDATE shipments SET status='ready', blocked_reason=NULL, version=version+1, updated_at=${now}::timestamptz
-      WHERE order_id=${input.orderId} AND status='held' RETURNING id`;
-    if ((rows as unknown as unknown[]).length === 0) return false;
-    await this.database.client`UPDATE shipment_dispatch_intents i SET state='pending', last_error_code=NULL, updated_at=${now}::timestamptz
-      FROM shipments s WHERE i.shipment_id=s.id AND s.order_id=${input.orderId}`;
-    await this.database.client`INSERT INTO audit_events (id, actor, action, resource_type, resource_id, occurred_at)
-      VALUES (${"aud_" + Math.random().toString(36).slice(2, 14)}, ${input.actor}, ${"shipment.dispatch_requeued"}, ${"shipment"}, ${input.orderId}, ${now}::timestamptz)`;
-    return true;
+    return await this.database.client.begin(async tx => {
+      await tx`SELECT pg_advisory_xact_lock(hashtext('shipment-pilot-quota'))`;
+      const rows = await tx`UPDATE shipments s SET status='ready', blocked_reason=NULL, version=version+1, updated_at=${now}::timestamptz
+        WHERE s.order_id=${input.orderId} AND s.status='held' AND s.provider_order_id IS NULL
+          AND EXISTS (SELECT 1 FROM shipment_dispatch_intents i WHERE i.shipment_id=s.id AND i.generation=s.dispatch_generation
+            AND i.reference_id=s.reference_id AND i.state='pending' AND (i.lease_version=2 OR i.attempts=0))
+          AND NOT EXISTS (SELECT 1 FROM shipment_dispatch_intents i WHERE i.shipment_id=s.id
+            AND (i.state IN ('leased','dispatched','unknown') OR (i.lease_version=1 AND i.state='pending' AND i.attempts>0)))
+        RETURNING s.id`;
+      if (!rows.length) return false;
+      for (const row of rows) {
+        await tx`UPDATE shipment_dispatch_intents i SET last_error_code=NULL, updated_at=${now}::timestamptz
+          FROM shipments s WHERE i.shipment_id=s.id AND s.id=${String(row.id)}
+            AND i.generation=s.dispatch_generation AND i.reference_id=s.reference_id AND i.state='pending'`;
+      }
+      await tx`INSERT INTO audit_events (id, actor, action, resource_type, resource_id, occurred_at)
+        VALUES (${"aud_" + Math.random().toString(36).slice(2, 14)}, ${input.actor}, 'shipment.dispatch_requeued', 'shipment', ${input.orderId}, ${now}::timestamptz)`;
+      return true;
+    });
   }
 
   /**
@@ -130,6 +145,25 @@ export class PostgresShipmentRepository {
     const leaseUntil = new Date(Date.parse(now) + leaseMs).toISOString();
     return await this.database.client.begin(async tx => {
       await tx`SELECT pg_advisory_xact_lock(hashtext('shipment-pilot-quota'))`;
+      // A legacy lease has no durable pre-send proof. A marked lease may
+      // already have reached the provider. Neither can be replayed on expiry.
+      await tx`WITH held AS (
+        UPDATE shipment_dispatch_intents SET state='unknown',
+          last_error_code=CASE WHEN lease_version=1 THEN 'LEGACY_LEASE_UNCERTAIN' ELSE 'DISPATCH_OUTCOME_UNKNOWN' END,
+          updated_at=${now}::timestamptz
+        WHERE (state='dispatched' AND (lease_expires_at IS NULL OR lease_expires_at<=${now}::timestamptz))
+          OR (lease_version=1 AND ((state='leased' AND (lease_expires_at IS NULL OR lease_expires_at<=${now}::timestamptz)) OR (state='pending' AND attempts>0)))
+        RETURNING shipment_id,generation,reference_id)
+        UPDATE shipments s SET status='booking_unknown', version=version+1, updated_at=${now}::timestamptz
+        FROM held h WHERE s.id=h.shipment_id AND s.dispatch_generation=h.generation AND s.reference_id=h.reference_id
+          AND s.provider_order_id IS NULL AND s.status IN ('ready','booking_pending','held')`;
+      await tx`WITH exhausted AS (
+        UPDATE shipment_dispatch_intents SET state='dead', last_error_code='UNSENT_LEASE_EXHAUSTED', updated_at=${now}::timestamptz
+        WHERE state='leased' AND lease_version=2 AND lease_expires_at<=${now}::timestamptz AND attempts>=max_attempts
+        RETURNING shipment_id,generation,reference_id)
+        UPDATE shipments s SET status='failed', version=version+1, updated_at=${now}::timestamptz
+        FROM exhausted e WHERE s.id=e.shipment_id AND s.dispatch_generation=e.generation AND s.reference_id=e.reference_id
+          AND s.provider_order_id IS NULL AND s.status='booking_pending'`;
       let admittedIds: string[] | null = null;
       if (bounds) {
         // One READ COMMITTED statement snapshot must count both states.
@@ -143,7 +177,7 @@ export class PostgresShipmentRepository {
           FROM shipments s
           LEFT JOIN shipping_quotes q ON q.id=s.quote_id AND q.order_id=s.order_id AND q.status='consumed'
           WHERE s.provider_order_id IS NOT NULL
-            OR (s.provider_order_id IS NULL AND s.status IN ('ready','booking_pending','booking_unknown')
+            OR (s.provider_order_id IS NULL
               AND EXISTS (SELECT 1 FROM shipment_dispatch_intents i WHERE i.shipment_id=s.id AND i.state IN ('leased','dispatched','unknown'))))
           SELECT COUNT(*)::int AS bookings,
             COALESCE(SUM(CASE WHEN cost_idr > 0 THEN cost_idr ELSE ${bounds.budgetIdr} END),0)::bigint AS committed
@@ -152,18 +186,24 @@ export class PostgresShipmentRepository {
         let budgetLeft = bounds.budgetIdr - Number(usage.committed);
         // New pilot admissions require the authoritative consumed quote. The
         // customer's charge can be zero; never reserve zero for unknown cost.
-        const candidates = (await tx`SELECT i.id,
+        const candidates = (await tx`SELECT i.id, (i.state='leased') AS reclaim,
             GREATEST(COALESCE(s.actual_amount_idr,0),COALESCE(s.quoted_amount_idr,0),q.provider_amount_idr) AS cost_idr
           FROM shipment_dispatch_intents i JOIN shipments s ON s.id=i.shipment_id
           JOIN shipping_quotes q ON q.id=s.quote_id AND q.order_id=s.order_id AND q.status='consumed' AND q.provider_amount_idr>0
-          WHERE (i.state='pending' OR (i.state='leased' AND i.lease_expires_at<${now}::timestamptz))
-            AND s.status IN ('ready','booking_pending') AND s.provider_order_id IS NULL
-          ORDER BY i.created_at FOR UPDATE OF i SKIP LOCKED`) as unknown as Array<{ id: string; cost_idr: number }>;
+          WHERE ((i.state='pending' AND (i.lease_version=2 OR i.attempts=0)) OR (i.state='leased' AND i.lease_version=2 AND i.lease_expires_at<=${now}::timestamptz))
+            AND i.attempts<i.max_attempts AND s.status IN ('ready','booking_pending') AND s.provider_order_id IS NULL
+            AND i.generation=s.dispatch_generation AND i.reference_id=s.reference_id
+            AND NOT EXISTS (SELECT 1 FROM shipment_dispatch_intents other WHERE other.shipment_id=s.id AND other.id<>i.id
+              AND (other.state IN ('leased','dispatched','unknown') OR (other.lease_version=1 AND other.state='pending' AND other.attempts>0)))
+          ORDER BY i.created_at FOR UPDATE OF i SKIP LOCKED`) as unknown as Array<{ id: string; cost_idr: number; reclaim: boolean }>;
         admittedIds = [];
         for (const candidate of candidates) {
-          if (admittedIds.length >= limit || slots <= 0) break;
+          if (admittedIds.length >= limit) break;
           const cost = Number(candidate.cost_idr);
-          if (!Number.isSafeInteger(cost) || cost <= 0 || cost > budgetLeft) continue;
+          if (!Number.isSafeInteger(cost) || cost <= 0) continue;
+          // A current v2 unsent expired lease already owns its reservation.
+          if (candidate.reclaim) { admittedIds.push(candidate.id); continue; }
+          if (slots <= 0 || cost > budgetLeft) continue;
           admittedIds.push(candidate.id);
           slots -= 1;
           budgetLeft -= cost;
@@ -173,14 +213,18 @@ export class PostgresShipmentRepository {
       // postgres.js tagged template (not drizzle execute): drizzle's prepared
       // path drops the RETURNING rows of this CTE-UPDATE shape in pg driver 2.x.
       const rows = admittedIds
-        ? await tx`UPDATE shipment_dispatch_intents i SET state='leased', attempts=i.attempts+1, lease_expires_at=${leaseUntil}::timestamptz, updated_at=${now}::timestamptz
+        ? await tx`UPDATE shipment_dispatch_intents i SET state='leased', lease_version=2, attempts=i.attempts+1, lease_expires_at=${leaseUntil}::timestamptz, updated_at=${now}::timestamptz
             WHERE i.id = ANY(${sqlArray(admittedIds)}) RETURNING i.id, i.shipment_id, i.attempts, i.max_attempts`
         : await tx`WITH claimed AS (
             SELECT i.id FROM shipment_dispatch_intents i
             JOIN shipments s ON s.id=i.shipment_id
-            WHERE (i.state='pending' OR (i.state='leased' AND i.lease_expires_at<${now}::timestamptz)) AND s.status IN ('ready','booking_pending')
+            WHERE ((i.state='pending' AND (i.lease_version=2 OR i.attempts=0)) OR (i.state='leased' AND i.lease_version=2 AND i.lease_expires_at<=${now}::timestamptz))
+            AND i.attempts<i.max_attempts AND s.status IN ('ready','booking_pending') AND s.provider_order_id IS NULL
+            AND i.generation=s.dispatch_generation AND i.reference_id=s.reference_id
+            AND NOT EXISTS (SELECT 1 FROM shipment_dispatch_intents other WHERE other.shipment_id=s.id AND other.id<>i.id
+              AND (other.state IN ('leased','dispatched','unknown') OR (other.lease_version=1 AND other.state='pending' AND other.attempts>0)))
             ORDER BY i.created_at LIMIT ${limit} FOR UPDATE OF i SKIP LOCKED)
-          UPDATE shipment_dispatch_intents i SET state='leased', attempts=i.attempts+1, lease_expires_at=${leaseUntil}::timestamptz, updated_at=${now}::timestamptz
+          UPDATE shipment_dispatch_intents i SET state='leased', lease_version=2, attempts=i.attempts+1, lease_expires_at=${leaseUntil}::timestamptz, updated_at=${now}::timestamptz
           FROM claimed WHERE i.id=claimed.id RETURNING i.id, i.shipment_id, i.attempts, i.max_attempts`;
       const claimedRows = rows as unknown as Array<{ id: string; shipment_id: string; attempts: number; max_attempts: number }>;
       const leases: DispatchLease[] = [];
@@ -203,6 +247,22 @@ export class PostgresShipmentRepository {
     });
   }
 
+  /** Persist the current attempt's send boundary before any provider HTTP. */
+  async markDispatchSent(input: DispatchFence, now: string): Promise<boolean> {
+    return await this.database.client.begin(async tx => {
+      await tx`SELECT pg_advisory_xact_lock(hashtext('shipment-pilot-quota'))`;
+      const rows = await tx`UPDATE shipment_dispatch_intents i SET state='dispatched', updated_at=${now}::timestamptz
+        FROM shipments s WHERE i.id=${input.intentId} AND i.shipment_id=${input.shipmentId}
+          AND i.generation=${input.dispatchGeneration} AND i.reference_id=${input.referenceId}
+          AND i.attempts=${input.attempts} AND i.lease_version=2 AND i.state='leased'
+          AND i.lease_expires_at>${now}::timestamptz AND s.id=i.shipment_id AND s.order_id=${input.orderId}
+          AND s.dispatch_generation=i.generation AND s.reference_id=i.reference_id
+          AND s.status='booking_pending' AND s.provider_order_id IS NULL
+        RETURNING i.id`;
+      return rows.length===1;
+    });
+  }
+
   /** Provider accepted the booking (or a reference-conflict recovery verified by getOrder). */
   /**
    * Provider accepted the booking (or a reference-conflict recovery verified
@@ -210,10 +270,25 @@ export class PostgresShipmentRepository {
    * transaction as the provider-order persistence, so pilot accounting can
    * never drift.
    */
-  async recordBookingAccepted(input: { intentId: string; shipmentId: string; orderId: string; providerOrderId: string; referenceId: string; priceIdr: number | null; waybillId: string | null; trackingId: string | null; trackingUrl: string | null; courierCompany: string | null; courierType: string | null; rawStatus: string | null }, now: string): Promise<void> {
-    await this.database.client.begin(async tx => {
+  async recordBookingAccepted(input: DispatchFence & { providerOrderId: string; priceIdr: number | null; waybillId: string | null; trackingId: string | null; trackingUrl: string | null; courierCompany: string | null; courierType: string | null; rawStatus: string | null }, now: string): Promise<"applied" | "stale"> {
+    return await this.database.client.begin(async tx => {
       // Publish actual provider cost under the same lock as pilot admission.
       await tx`SELECT pg_advisory_xact_lock(hashtext('shipment-pilot-quota'))`;
+      const owned = await tx`SELECT i.id,i.max_attempts FROM shipment_dispatch_intents i JOIN shipments s ON s.id=i.shipment_id
+        WHERE i.id=${input.intentId} AND i.shipment_id=${input.shipmentId} AND i.generation=${input.dispatchGeneration}
+          AND i.reference_id=${input.referenceId} AND i.attempts=${input.attempts} AND i.lease_version=2
+          AND i.state IN ('dispatched','unknown') AND s.order_id=${input.orderId}
+          AND s.dispatch_generation=i.generation AND s.reference_id=i.reference_id
+          AND s.status IN ('booking_pending','booking_unknown') AND s.provider_order_id IS NULL FOR UPDATE OF i,s`;
+      if (!owned.length) {
+        // Keep a late success for reconciliation, not as financial authority.
+        await tx`INSERT INTO shipment_dispatch_late_observations (intent_id,attempts,provider_order_id,reference_id,price_idr,observed_at)
+          SELECT id,${input.attempts},${input.providerOrderId},reference_id,${input.priceIdr},${now}::timestamptz
+          FROM shipment_dispatch_intents WHERE id=${input.intentId} AND shipment_id=${input.shipmentId}
+            AND generation=${input.dispatchGeneration} AND reference_id=${input.referenceId} AND attempts>=${input.attempts}
+          ON CONFLICT DO NOTHING`;
+        return "stale";
+      }
       await tx`UPDATE shipments SET status='booked', provider_order_id=${input.providerOrderId}, courier_company=COALESCE(${input.courierCompany},courier_company), courier_service=COALESCE(courier_service,${input.courierCompany}), courier_type=COALESCE(courier_type,${input.courierType}), waybill_id=COALESCE(${input.waybillId},waybill_id), tracking_id=COALESCE(${input.trackingId},tracking_id), tracking_url=COALESCE(${input.trackingUrl},tracking_url), actual_amount_idr=COALESCE(${input.priceIdr},actual_amount_idr), latest_provider_status=${input.rawStatus}, version=version+1, updated_at=${now}::timestamptz WHERE id=${input.shipmentId} AND status IN ('booking_pending','booking_unknown','ready')`;
       await tx`UPDATE shipment_dispatch_intents SET state='complete', updated_at=${now}::timestamptz WHERE id=${input.intentId}`;
       await tx`INSERT INTO shipment_pilot_ledger (id, shipment_id, reference_id, state, amount_idr, created_at, updated_at)
@@ -223,25 +298,44 @@ export class PostgresShipmentRepository {
         await tx`INSERT INTO shipment_finance_events (id,shipment_id,order_id,kind,amount_idr,currency,provider_ref,snapshot,created_at)
           VALUES (${`fin_${sqlFraction(input.shipmentId)}_booked`},${input.shipmentId},${input.orderId},'provider_booked',${input.priceIdr},'IDR',${input.providerOrderId},${JSON.stringify({ referenceId: input.referenceId, rawStatus: input.rawStatus })}::jsonb,${now}::timestamptz) ON CONFLICT DO NOTHING`;
       }
+      return "applied";
     });
   }
 
   /** Definitive provider refusal (validation): intent dead or retried on a new generation by ops. */
-  async recordBookingRefused(input: { intentId: string; shipmentId: string; errorCode: string; attempts: number; maxAttempts: number }, now: string): Promise<void> {
-    const dead = input.attempts >= input.maxAttempts;
-    await this.database.client.begin(async tx => {
-      await tx`UPDATE shipment_dispatch_intents SET state=${dead ? "dead" : "pending"}, last_error_code=${input.errorCode}, updated_at=${now}::timestamptz WHERE id=${input.intentId}`;
-      await tx`UPDATE shipments SET status=${dead ? "failed" : "ready"}, version=version+1, updated_at=${now}::timestamptz WHERE id=${input.shipmentId} AND status='booking_pending'`;
-      // A definitive provider refusal releases the reservation ONLY when the
-      // lease dies; a same-lease retry keeps reserving (conservative).
+  async recordBookingRefused(input: DispatchFence & { errorCode: string }, now: string): Promise<"applied" | "stale"> {
+    return await this.database.client.begin(async tx => {
+      await tx`SELECT pg_advisory_xact_lock(hashtext('shipment-pilot-quota'))`;
+      const owned = await tx`SELECT i.id,i.max_attempts FROM shipment_dispatch_intents i JOIN shipments s ON s.id=i.shipment_id
+        WHERE i.id=${input.intentId} AND i.shipment_id=${input.shipmentId} AND i.generation=${input.dispatchGeneration}
+          AND i.reference_id=${input.referenceId} AND i.attempts=${input.attempts} AND i.lease_version=2
+          AND i.state IN ('dispatched','unknown') AND s.order_id=${input.orderId}
+          AND s.dispatch_generation=i.generation AND s.reference_id=i.reference_id
+          AND s.status IN ('booking_pending','booking_unknown') AND s.provider_order_id IS NULL FOR UPDATE OF i,s`;
+      if (!owned.length) return "stale";
+      const dead = input.attempts>=Number(owned[0]?.max_attempts);
+      await tx`UPDATE shipment_dispatch_intents SET state=${dead ? "dead" : "pending"}, lease_expires_at=NULL, last_error_code=${input.errorCode}, updated_at=${now}::timestamptz WHERE id=${input.intentId}`;
+      await tx`UPDATE shipments SET status=${dead ? "failed" : "ready"}, version=version+1, updated_at=${now}::timestamptz WHERE id=${input.shipmentId}`;
       if (dead) await tx`UPDATE shipment_pilot_ledger SET state='released', updated_at=${now}::timestamptz WHERE shipment_id=${input.shipmentId} AND state='reserved'`;
+      return "applied";
     });
   }
 
-  /** Ambiguous provider outcome: freeze for reconciliation; never blind-retry. */
-  async recordBookingUnknown(input: { intentId: string; shipmentId: string; errorCode: string }, now: string): Promise<void> {
-    await this.database.db.execute(sql`UPDATE shipment_dispatch_intents SET state='unknown', last_error_code=${input.errorCode}, updated_at=${now}::timestamptz WHERE id=${input.intentId}`);
-    await this.database.db.execute(sql`UPDATE shipments SET status='booking_unknown', version=version+1, updated_at=${now}::timestamptz WHERE id=${input.shipmentId} AND status IN ('booking_pending','ready')`);
+  /** Ambiguous outcome: freeze the current attempt, never blindly retry. */
+  async recordBookingUnknown(input: DispatchFence & { errorCode: string }, now: string): Promise<"applied" | "stale"> {
+    return await this.database.client.begin(async tx => {
+      await tx`SELECT pg_advisory_xact_lock(hashtext('shipment-pilot-quota'))`;
+      const owned = await tx`SELECT i.id,i.max_attempts FROM shipment_dispatch_intents i JOIN shipments s ON s.id=i.shipment_id
+        WHERE i.id=${input.intentId} AND i.shipment_id=${input.shipmentId} AND i.generation=${input.dispatchGeneration}
+          AND i.reference_id=${input.referenceId} AND i.attempts=${input.attempts} AND i.lease_version=2
+          AND i.state IN ('dispatched','unknown') AND s.order_id=${input.orderId}
+          AND s.dispatch_generation=i.generation AND s.reference_id=i.reference_id
+          AND s.status IN ('booking_pending','booking_unknown') AND s.provider_order_id IS NULL FOR UPDATE OF i,s`;
+      if (!owned.length) return "stale";
+      await tx`UPDATE shipment_dispatch_intents SET state='unknown', last_error_code=${input.errorCode}, updated_at=${now}::timestamptz WHERE id=${input.intentId}`;
+      await tx`UPDATE shipments SET status='booking_unknown', version=version+1, updated_at=${now}::timestamptz WHERE id=${input.shipmentId}`;
+      return "applied";
+    });
   }
 
   /** Attempt to advance the physical chain with a monotonic guard; returns the effective status. */
@@ -326,6 +420,8 @@ export class PostgresShipmentRepository {
   }
 }
 
+export type DispatchFence = Pick<DispatchLease, "intentId" | "shipmentId" | "orderId" | "referenceId" | "dispatchGeneration" | "attempts">;
+
 export interface DispatchLease {
   intentId: string;
   attempts: number;
@@ -386,8 +482,9 @@ function mapLease(c: Record<string, unknown>): Omit<DispatchLease, "intentId" | 
  */
 export async function markShipmentReadyForDispatchTx(tx: unknown, input: { orderId: string; weightGrams: number | null; actor: string }, now: string): Promise<void> {
   const run = (tx as { unsafe: (query: string, values?: unknown[]) => Promise<unknown[]> }).unsafe.bind(tx) as (query: string, values: unknown[]) => Promise<unknown[]>;
-  await run("UPDATE shipments SET status='ready', weight_grams=COALESCE($1,weight_grams), version=version+1, updated_at=$2::timestamptz WHERE order_id=$3 AND status IN ('not_ready','failed','held')", [input.weightGrams, now, input.orderId]);
-  await run("INSERT INTO shipment_dispatch_intents (id,shipment_id,generation,reference_id,state,attempts,max_attempts,created_at,updated_at) SELECT 'int_' || left(md5(s.id), 12) || '_g' || s.dispatch_generation, s.id, s.dispatch_generation, s.reference_id, 'pending', 0, 5, $2::timestamptz, $2::timestamptz FROM shipments s WHERE s.order_id=$1 AND s.status='ready' ON CONFLICT(shipment_id,generation) DO UPDATE SET state='pending', updated_at=EXCLUDED.updated_at", [input.orderId, now]);
+  await run("SELECT pg_advisory_xact_lock(hashtext('shipment-pilot-quota'))", []);
+  await run("UPDATE shipments s SET status='ready', weight_grams=COALESCE($1,weight_grams), version=version+1, updated_at=$2::timestamptz WHERE order_id=$3 AND status IN ('not_ready','failed','held') AND provider_order_id IS NULL AND NOT EXISTS (SELECT 1 FROM shipment_dispatch_intents i WHERE i.shipment_id=s.id AND (i.state IN ('leased','dispatched','unknown') OR (i.lease_version=1 AND i.state='pending' AND i.attempts>0) OR (i.generation=s.dispatch_generation AND (i.state<>'pending' OR i.reference_id<>s.reference_id))))", [input.weightGrams, now, input.orderId]);
+  await run("INSERT INTO shipment_dispatch_intents (id,shipment_id,generation,reference_id,state,attempts,max_attempts,created_at,updated_at) SELECT 'int_' || left(md5(s.id), 12) || '_g' || s.dispatch_generation, s.id, s.dispatch_generation, s.reference_id, 'pending', 0, 5, $2::timestamptz, $2::timestamptz FROM shipments s WHERE s.order_id=$1 AND s.status='ready' ON CONFLICT(shipment_id,generation) DO NOTHING", [input.orderId, now]);
 }
 
 /** postgres.js accepts plain arrays as parameters; typed helper keeps tsc happy. */
