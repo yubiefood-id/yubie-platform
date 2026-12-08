@@ -107,6 +107,7 @@ export class PostgresShipmentRepository {
             AND i.reference_id=s.reference_id AND i.state='pending' AND (i.lease_version=2 OR i.attempts=0))
           AND NOT EXISTS (SELECT 1 FROM shipment_dispatch_intents i WHERE i.shipment_id=s.id
             AND (i.state IN ('leased','dispatched','unknown') OR (i.lease_version=1 AND i.state='pending' AND i.attempts>0)))
+          AND NOT EXISTS (SELECT 1 FROM shipment_dispatch_late_observations obs JOIN shipment_dispatch_intents prior ON prior.id=obs.intent_id WHERE prior.shipment_id=s.id)
         RETURNING s.id`;
       if (!rows.length) return false;
       for (const row of rows) {
@@ -166,6 +167,10 @@ export class PostgresShipmentRepository {
           AND s.provider_order_id IS NULL AND s.status='booking_pending'`;
       let admittedIds: string[] | null = null;
       if (bounds) {
+        // An unmatched late success represents possible unaccounted external
+        // spend. Stop further pilot admissions until audited reconciliation.
+        const unresolvedLate = await tx`SELECT 1 FROM shipment_dispatch_late_observations LIMIT 1`;
+        if (unresolvedLate.length) return [];
         // One READ COMMITTED statement snapshot must count both states.
         // Booking completion can commit between separate SELECTs despite the
         // claim advisory lock, making a reserved shipment disappear from usage.
@@ -193,6 +198,7 @@ export class PostgresShipmentRepository {
           WHERE ((i.state='pending' AND (i.lease_version=2 OR i.attempts=0)) OR (i.state='leased' AND i.lease_version=2 AND i.lease_expires_at<=${now}::timestamptz))
             AND i.attempts<i.max_attempts AND s.status IN ('ready','booking_pending') AND s.provider_order_id IS NULL
             AND i.generation=s.dispatch_generation AND i.reference_id=s.reference_id
+            AND NOT EXISTS (SELECT 1 FROM shipment_dispatch_late_observations obs JOIN shipment_dispatch_intents prior ON prior.id=obs.intent_id WHERE prior.shipment_id=s.id)
             AND NOT EXISTS (SELECT 1 FROM shipment_dispatch_intents other WHERE other.shipment_id=s.id AND other.id<>i.id
               AND (other.state IN ('leased','dispatched','unknown') OR (other.lease_version=1 AND other.state='pending' AND other.attempts>0)))
           ORDER BY i.created_at FOR UPDATE OF i SKIP LOCKED`) as unknown as Array<{ id: string; cost_idr: number; reclaim: boolean }>;
@@ -202,7 +208,12 @@ export class PostgresShipmentRepository {
           const cost = Number(candidate.cost_idr);
           if (!Number.isSafeInteger(cost) || cost <= 0) continue;
           // A current v2 unsent expired lease already owns its reservation.
-          if (candidate.reclaim) { admittedIds.push(candidate.id); continue; }
+          if (candidate.reclaim) {
+            // Reuse an already-counted reservation at the cap, but do not
+            // start a send if observed commitments now exceed the bounds.
+            if (slots>=0 && budgetLeft>=0) admittedIds.push(candidate.id);
+            continue;
+          }
           if (slots <= 0 || cost > budgetLeft) continue;
           admittedIds.push(candidate.id);
           slots -= 1;
@@ -221,6 +232,7 @@ export class PostgresShipmentRepository {
             WHERE ((i.state='pending' AND (i.lease_version=2 OR i.attempts=0)) OR (i.state='leased' AND i.lease_version=2 AND i.lease_expires_at<=${now}::timestamptz))
             AND i.attempts<i.max_attempts AND s.status IN ('ready','booking_pending') AND s.provider_order_id IS NULL
             AND i.generation=s.dispatch_generation AND i.reference_id=s.reference_id
+            AND NOT EXISTS (SELECT 1 FROM shipment_dispatch_late_observations obs JOIN shipment_dispatch_intents prior ON prior.id=obs.intent_id WHERE prior.shipment_id=s.id)
             AND NOT EXISTS (SELECT 1 FROM shipment_dispatch_intents other WHERE other.shipment_id=s.id AND other.id<>i.id
               AND (other.state IN ('leased','dispatched','unknown') OR (other.lease_version=1 AND other.state='pending' AND other.attempts>0)))
             ORDER BY i.created_at LIMIT ${limit} FOR UPDATE OF i SKIP LOCKED)
@@ -258,6 +270,7 @@ export class PostgresShipmentRepository {
           AND i.lease_expires_at>${now}::timestamptz AND s.id=i.shipment_id AND s.order_id=${input.orderId}
           AND s.dispatch_generation=i.generation AND s.reference_id=i.reference_id
           AND s.status='booking_pending' AND s.provider_order_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM shipment_dispatch_late_observations obs JOIN shipment_dispatch_intents prior ON prior.id=obs.intent_id WHERE prior.shipment_id=s.id)
         RETURNING i.id`;
       return rows.length===1;
     });
@@ -283,9 +296,11 @@ export class PostgresShipmentRepository {
       if (!owned.length) {
         // Keep a late success for reconciliation, not as financial authority.
         await tx`INSERT INTO shipment_dispatch_late_observations (intent_id,attempts,provider_order_id,reference_id,price_idr,observed_at)
-          SELECT id,${input.attempts},${input.providerOrderId},reference_id,${input.priceIdr},${now}::timestamptz
-          FROM shipment_dispatch_intents WHERE id=${input.intentId} AND shipment_id=${input.shipmentId}
-            AND generation=${input.dispatchGeneration} AND reference_id=${input.referenceId} AND attempts>=${input.attempts}
+          SELECT i.id,${input.attempts},${input.providerOrderId},i.reference_id,${input.priceIdr},${now}::timestamptz
+          FROM shipment_dispatch_intents i WHERE i.id=${input.intentId} AND i.shipment_id=${input.shipmentId}
+            AND i.generation=${input.dispatchGeneration} AND i.reference_id=${input.referenceId} AND i.attempts>=${input.attempts}
+            AND NOT EXISTS (SELECT 1 FROM shipments s WHERE s.id=i.shipment_id AND s.dispatch_generation=i.generation
+              AND s.reference_id=i.reference_id AND s.provider_order_id=${input.providerOrderId} AND i.state='complete' AND i.attempts=${input.attempts})
           ON CONFLICT DO NOTHING`;
         return "stale";
       }
@@ -483,7 +498,7 @@ function mapLease(c: Record<string, unknown>): Omit<DispatchLease, "intentId" | 
 export async function markShipmentReadyForDispatchTx(tx: unknown, input: { orderId: string; weightGrams: number | null; actor: string }, now: string): Promise<void> {
   const run = (tx as { unsafe: (query: string, values?: unknown[]) => Promise<unknown[]> }).unsafe.bind(tx) as (query: string, values: unknown[]) => Promise<unknown[]>;
   await run("SELECT pg_advisory_xact_lock(hashtext('shipment-pilot-quota'))", []);
-  await run("UPDATE shipments s SET status='ready', weight_grams=COALESCE($1,weight_grams), version=version+1, updated_at=$2::timestamptz WHERE order_id=$3 AND status IN ('not_ready','failed','held') AND provider_order_id IS NULL AND NOT EXISTS (SELECT 1 FROM shipment_dispatch_intents i WHERE i.shipment_id=s.id AND (i.state IN ('leased','dispatched','unknown') OR (i.lease_version=1 AND i.state='pending' AND i.attempts>0) OR (i.generation=s.dispatch_generation AND (i.state<>'pending' OR i.reference_id<>s.reference_id))))", [input.weightGrams, now, input.orderId]);
+  await run("UPDATE shipments s SET status='ready', weight_grams=COALESCE($1,weight_grams), version=version+1, updated_at=$2::timestamptz WHERE order_id=$3 AND status IN ('not_ready','failed','held') AND provider_order_id IS NULL AND NOT EXISTS (SELECT 1 FROM shipment_dispatch_intents i WHERE i.shipment_id=s.id AND (i.state IN ('leased','dispatched','unknown') OR (i.lease_version=1 AND i.state='pending' AND i.attempts>0) OR (i.generation=s.dispatch_generation AND (i.state<>'pending' OR i.reference_id<>s.reference_id)))) AND NOT EXISTS (SELECT 1 FROM shipment_dispatch_late_observations obs JOIN shipment_dispatch_intents prior ON prior.id=obs.intent_id WHERE prior.shipment_id=s.id)", [input.weightGrams, now, input.orderId]);
   await run("INSERT INTO shipment_dispatch_intents (id,shipment_id,generation,reference_id,state,attempts,max_attempts,created_at,updated_at) SELECT 'int_' || left(md5(s.id), 12) || '_g' || s.dispatch_generation, s.id, s.dispatch_generation, s.reference_id, 'pending', 0, 5, $2::timestamptz, $2::timestamptz FROM shipments s WHERE s.order_id=$1 AND s.status='ready' ON CONFLICT(shipment_id,generation) DO NOTHING", [input.orderId, now]);
 }
 
