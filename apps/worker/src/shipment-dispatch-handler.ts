@@ -47,8 +47,10 @@ export async function runShipmentDispatch(database: Database, correlationId: str
   const leases = await repo.claimDispatchIntents(MAX_BOOKINGS_PER_RUN, now, LEASE_MS, bounds);
   if (leases.length === 0 && bounds) increment("shipment_pilot_quota_window_full_total");
   for (const lease of leases) {
+    const fence = { intentId: lease.intentId, shipmentId: lease.shipmentId, orderId: lease.orderId,
+      referenceId: lease.referenceId, dispatchGeneration: lease.dispatchGeneration, attempts: lease.attempts };
     if (!lease.courierCompany || !lease.courierServiceCode || !lease.origin || !lease.delivery) {
-      await repo.blockDispatch({ shipmentId: lease.shipmentId, intentId: lease.intentId, orderId: lease.orderId, reason: "DISPATCH_CONTEXT_INCOMPLETE" }, new Date().toISOString());
+      await repo.blockDispatch({ ...fence, reason: "DISPATCH_CONTEXT_INCOMPLETE" }, new Date().toISOString());
       console.error(JSON.stringify({ level: "warn", event: "worker.shipment_dispatch_blocked", shipmentId: lease.shipmentId, reason: "DISPATCH_CONTEXT_INCOMPLETE" }));
       increment("shipment_dispatch_blocked_total");
       continue;
@@ -59,7 +61,7 @@ export async function runShipmentDispatch(database: Database, correlationId: str
     const destinationNote = typeof lease.delivery.notes === "string" ? lease.delivery.notes.trim() : "";
     const name = (typeof lease.delivery.name === "string" ? lease.delivery.name : "") || (lease.customerName ?? "Pelanggan Yubie");
     if (!phone || !address) {
-      await repo.blockDispatch({ shipmentId: lease.shipmentId, intentId: lease.intentId, orderId: lease.orderId, reason: "DESTINATION_INCOMPLETE" }, new Date().toISOString());
+      await repo.blockDispatch({ ...fence, reason: "DESTINATION_INCOMPLETE" }, new Date().toISOString());
       increment("shipment_dispatch_blocked_total");
       continue;
     }
@@ -69,7 +71,7 @@ export async function runShipmentDispatch(database: Database, correlationId: str
     // machine-readable reason, audit event — never a partial booking.
     const blocker = await repo.dispatchBlockers(lease.shipmentId, lease.orderId);
     if (blocker) {
-      await repo.blockDispatch({ shipmentId: lease.shipmentId, intentId: lease.intentId, orderId: lease.orderId, reason: blocker }, new Date().toISOString());
+      await repo.blockDispatch({ ...fence, reason: blocker }, new Date().toISOString());
       console.error(JSON.stringify({ level: "warn", event: "worker.shipment_dispatch_blocked", shipmentId: lease.shipmentId, reason: blocker }));
       increment("shipment_dispatch_blocked_total");
       continue;
@@ -81,7 +83,7 @@ export async function runShipmentDispatch(database: Database, correlationId: str
     // omitted or substituted goods (strict 1:1 mapping, no fabricated data).
     const lines = Array.isArray(lease.lines) ? (lease.lines as OrderLineRecord[]) : [];
     if (lines.length === 0) {
-      await repo.blockDispatch({ shipmentId: lease.shipmentId, intentId: lease.intentId, orderId: lease.orderId, reason: "ORDER_LINES_MISSING" }, new Date().toISOString());
+      await repo.blockDispatch({ ...fence, reason: "ORDER_LINES_MISSING" }, new Date().toISOString());
       increment("shipment_dispatch_blocked_total");
       continue;
     }
@@ -111,13 +113,13 @@ export async function runShipmentDispatch(database: Database, correlationId: str
       });
     }
     if (lineBlock !== null) {
-      await repo.blockDispatch({ shipmentId: lease.shipmentId, intentId: lease.intentId, orderId: lease.orderId, reason: lineBlock }, new Date().toISOString());
+      await repo.blockDispatch({ ...fence, reason: lineBlock }, new Date().toISOString());
       console.error(JSON.stringify({ level: "warn", event: "worker.shipment_dispatch_blocked", shipmentId: lease.shipmentId, reason: lineBlock }));
       increment("shipment_dispatch_blocked_total");
       continue;
     }
     if (items.length !== lines.length) {
-      await repo.blockDispatch({ shipmentId: lease.shipmentId, intentId: lease.intentId, orderId: lease.orderId, reason: "ITEM_COUNT_MISMATCH" }, new Date().toISOString());
+      await repo.blockDispatch({ ...fence, reason: "ITEM_COUNT_MISMATCH" }, new Date().toISOString());
       increment("shipment_dispatch_blocked_total");
       continue;
     }
@@ -135,8 +137,14 @@ export async function runShipmentDispatch(database: Database, correlationId: str
       ? { origin: { postalCode: originLocation.postalCode }, destination: { postalCode } }
       : null);
     if (!route) {
-      await repo.blockDispatch({ shipmentId: lease.shipmentId, intentId: lease.intentId, orderId: lease.orderId, reason: "QUOTED_ROUTE_INCOMPLETE" }, new Date().toISOString());
+      await repo.blockDispatch({ ...fence, reason: "QUOTED_ROUTE_INCOMPLETE" }, new Date().toISOString());
       increment("shipment_dispatch_blocked_total");
+      continue;
+    }
+    // A durable marker is required before sending. An expired or superseded
+    // lease cannot mark or POST; marked attempts are held for reconciliation.
+    if (!await repo.markDispatchSent(fence, new Date().toISOString())) {
+      increment("shipment_dispatch_stale_total");
       continue;
     }
     const result = await provider.createBooking({
@@ -158,18 +166,15 @@ export async function runShipmentDispatch(database: Database, correlationId: str
         // Verify through the authoritative order read before trusting it.
         const verified = await provider.getOrder(handle.providerOrderId);
         if (!verified.ok || !verified.value) {
-          await repo.recordBookingUnknown({ intentId: lease.intentId, shipmentId: lease.shipmentId, errorCode: "REFERENCE_CONFLICT_UNVERIFIED" }, outcomeAt);
+          await repo.recordBookingUnknown({ ...fence, errorCode: "REFERENCE_CONFLICT_UNVERIFIED" }, outcomeAt);
           increment("shipment_booking_unknown_total");
           continue;
         }
         handle = verified.value;
       }
-      await repo.recordBookingAccepted({
-        intentId: lease.intentId,
-        shipmentId: lease.shipmentId,
-        orderId: lease.orderId,
+      const recorded = await repo.recordBookingAccepted({
+        ...fence,
         providerOrderId: handle.providerOrderId,
-        referenceId: lease.referenceId,
         priceIdr: handle.priceIdr,
         waybillId: handle.waybillId,
         trackingId: handle.trackingId,
@@ -178,14 +183,18 @@ export async function runShipmentDispatch(database: Database, correlationId: str
         courierType: handle.courierType,
         rawStatus: handle.rawStatus,
       }, outcomeAt);
+      if (recorded === "stale") {
+        increment("shipment_dispatch_stale_total");
+        continue;
+      }
       console.log(JSON.stringify({ level: "info", event: "worker.shipment_booked", correlationId, shipmentId: lease.shipmentId, providerOrderId: handle.providerOrderId, priceIdr: handle.priceIdr }));
       increment("shipment_booked_total");
     } else if (result.error.code === "validation") {
-      await repo.recordBookingRefused({ intentId: lease.intentId, shipmentId: lease.shipmentId, errorCode: `PROVIDER_${result.error.code.toUpperCase()}`, attempts: lease.attempts, maxAttempts: lease.maxAttempts }, outcomeAt);
+      await repo.recordBookingRefused({ ...fence, errorCode: `PROVIDER_${result.error.code.toUpperCase()}` }, outcomeAt);
       increment("shipment_dispatch_refused_total");
     } else {
       // timeout/unavailable: ambiguous — a booking may exist at the provider.
-      await repo.recordBookingUnknown({ intentId: lease.intentId, shipmentId: lease.shipmentId, errorCode: `PROVIDER_${result.error.code.toUpperCase()}` }, outcomeAt);
+      await repo.recordBookingUnknown({ ...fence, errorCode: `PROVIDER_${result.error.code.toUpperCase()}` }, outcomeAt);
       increment("shipment_booking_unknown_total");
     }
   }
