@@ -247,11 +247,22 @@ export class PostgresOperations implements OperationsPort {
     need(reason.trim().length >= 3 && reason.length <= 300, "VALIDATION", 400, "Reason required");
     return this.command(actor, key, "fulfill", { orderId, requeue: true, reason }, async (tx, roles) => {
       this.permit(roles, "fulfillment:write");
+      await tx`SELECT pg_advisory_xact_lock(hashtext('shipment-pilot-quota'))`;
       const rows = await tx`SELECT id,status,blocked_reason FROM shipments WHERE order_id=${orderId} FOR UPDATE`;
       need(rows[0], "NOT_FOUND", 404, "Shipment not found");
       need(rows[0].status === "held", "CONFLICT", 409, "Only a held shipment can be requeued");
-      await tx`UPDATE shipments SET status='ready', blocked_reason=NULL, version=version+1, updated_at=now() WHERE id=${rows[0].id}`;
-      await tx`UPDATE shipment_dispatch_intents SET state='pending', last_error_code=NULL, updated_at=now() WHERE shipment_id=${rows[0].id}`;
+      const requeued = await tx`UPDATE shipments s SET status='ready', blocked_reason=NULL, version=version+1, updated_at=now()
+        WHERE s.id=${rows[0].id} AND s.provider_order_id IS NULL
+          AND EXISTS (SELECT 1 FROM shipment_dispatch_intents i WHERE i.shipment_id=s.id AND i.generation=s.dispatch_generation
+            AND i.reference_id=s.reference_id AND i.state='pending' AND (i.lease_version=2 OR i.attempts=0))
+          AND NOT EXISTS (SELECT 1 FROM shipment_dispatch_intents i WHERE i.shipment_id=s.id
+            AND (i.state IN ('leased','dispatched','unknown') OR (i.lease_version=1 AND i.state='pending' AND i.attempts>0)))
+          AND NOT EXISTS (SELECT 1 FROM shipment_dispatch_late_observations obs JOIN shipment_dispatch_intents prior ON prior.id=obs.intent_id WHERE prior.shipment_id=s.id)
+        RETURNING s.id`;
+      need(requeued.length === 1, "CONFLICT", 409, "Dispatch outcome requires reconciliation before requeue");
+      await tx`UPDATE shipment_dispatch_intents i SET last_error_code=NULL, updated_at=now()
+        FROM shipments s WHERE i.shipment_id=s.id AND s.id=${rows[0].id} AND i.generation=s.dispatch_generation
+          AND i.reference_id=s.reference_id AND i.state='pending'`;
       await this.audit(tx, actor, "shipment.dispatch_requeued", orderId, { reason, previousReason: rows[0].blocked_reason });
       return { orderId, stage: "ready", requeued: true };
     });
