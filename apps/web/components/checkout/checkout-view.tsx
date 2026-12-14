@@ -4,24 +4,27 @@ import Link from "next/link";
 import {useRouter} from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { PurchaseOptions } from "@/components/commerce/purchase-options";
-import { DeliveryMap } from "@/components/delivery/delivery-map";
+import { LocationPicker } from "@/components/delivery/location-picker";
 import { useCart, useCartDisplayLines } from "@/features/cart/cart-context";
 import { trackEvent } from "@/lib/analytics";
 import { formatRupiah } from "@/lib/format";
 import { CHECKOUT_ATTEMPT_STORAGE_KEY, rememberRecoveredCheckout, storedAttemptForRequest, classifyCheckoutResponse, type HeldAttempt } from "@/lib/proxy-headers";
 
 import {prepareCheckoutSession,timeoutSignal,withCheckoutLock,type CheckoutSessionReadiness} from "@/lib/checkout-session";
-import { customerRequest } from "@/lib/customer-api";
-import type { DeliveryMapPoint } from "@yubie/integrations/google-maps/browser";
+import type { DeliveryAddressInput, DeliveryPinInput, OrderDeliveryPoint } from "@yubie/domain";
 type CheckoutPhase = "form" | "creating" | "redirecting" | "pending" | "unknown" | "exception" | "unavailable" | "stock_unavailable" | "error";
 interface Quote {subtotalAmount:number;discountAmount:number;shippingAmount:number|null;totalAmount:number|null;stockAvailable:boolean;shippingAvailable:boolean}
 /** ADR-014 courier delivery option: server-issued quote id is the ONLY thing
  *  the browser contributes; every amount shown here is display-only and
  *  re-derived server-side at payment-session creation. */
 interface DeliveryOption {quoteId:string;courierCompany:string;courierName:string|null;courierServiceCode:string;courierServiceName:string|null;deliveryType:"now"|"scheduled";durationDescription:string|null;totalShippingIdr:number;providerAmountIdr:number;taxAmountIdr:number}
-/** Server-side reverse-geocode preview: the structured parts are best-effort
- *  suggestions the customer may edit; nothing is submitted automatically. */
-interface LocationPreview { label: string; latitude: number; longitude: number; address?: { province?: string; city?: string; district?: string; postalCode?: string } }
+interface CourierRates {
+  key: string;
+  options: DeliveryOption[];
+  note: string | null;
+}
+
+const PIN_RECONFIRM = "Konfirmasi ulang titik pengiriman atau lanjutkan dengan alamat manual.";
 
 interface CheckoutFormState {
   email: string;
@@ -39,7 +42,7 @@ const EMPTY_FORM: CheckoutFormState = { email: "", name: "", phone: "", address:
 interface SavedAddress {
   id: string;
   isDefault: boolean;
-  pin: { latitude: number; longitude: number } | null;
+  pin: OrderDeliveryPoint | null;
   address: { recipientName: string; recipientPhone: string; fullAddress: string; city: string; postalCode: string };
 }
 
@@ -57,10 +60,12 @@ export function CheckoutView() {
   const [form, setForm] = useState<CheckoutFormState>(EMPTY_FORM);
   const [mode, setMode] = useState<"unknown" | "live" | "preview">("unknown");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [supportTrace, setSupportTrace] = useState<string | null>(null);
   // One logical checkout attempt = one idempotency key, bound to the cart it
   // was minted for. The key survives an ambiguous outcome so a retry dedupes
   // at the server; a definitive HTTP response closes the attempt.
   const attemptRef = useRef<HeldAttempt | null>(null);
+  const submitting = useRef(false);
   // The guest checkout cookie is issued before the first submit so a lost
   // first response cannot leave the retry under a different guest identity.
   const sessionReadyRef = useRef<Promise<CheckoutSessionReadiness> | null>(null);
@@ -71,26 +76,36 @@ export function CheckoutView() {
   const [coveredCities,setCoveredCities]=useState<string[]>([]);
   // Courier delivery options arrive only when free city coverage does not
   // cover the destination; selection resets whenever the cart or address changes.
-  const [deliveryOptions,setDeliveryOptions]=useState<DeliveryOption[]|null>(null);
+  const [rates, setRates] = useState<CourierRates | null>(null);
+  const [quoteRevision, setQuoteRevision] = useState(0);
   const [selectedQuoteId,setSelectedQuoteId]=useState<string|null>(null);
-  const [deliveryNote,setDeliveryNote]=useState<string|null>(null);
-  const [locating,setLocating]=useState(false);
-  const [locationNote,setLocationNote]=useState<string|null>(null);
-  const [mapPoint,setMapPoint]=useState<DeliveryMapPoint|null>(null);
-  // Address search (Places autocomplete) is the GPS alternative for customers
-  // who decline the location permission; it degrades honestly when the
-  // location service is not activated server-side.
-  const [addressQuery,setAddressQuery]=useState("");
-  const [suggestions,setSuggestions]=useState<{id:string;label:string}[]>([]);
-  const [searchUnavailable,setSearchUnavailable]=useState(false);
-  const placesSessionRef=useRef<string|null>(null);
+  const [mapsAvailable, setMapsAvailable] = useState(false);
+  const [pin, setPin] = useState<DeliveryPinInput | null>(null);
+  const [pickerRevision, setPickerRevision] = useState(0);
   // Saved account addresses for logged-in customers (null = not loaded/guest).
   const [savedAddresses,setSavedAddresses]=useState<SavedAddress[]|null>(null);
   const [selectedAddressId,setSelectedAddressId]=useState<string|null>(null);
-  const requestBody=JSON.stringify({lines:lines.map(({line})=>({productId:line.productId,sizeId:line.sizeId,quantity:line.quantity})),customerEmail:form.email.trim(),...(form.name.trim()?{customerName:form.name.trim()}:{}),delivery:{...(form.name.trim()?{name:form.name.trim()}:{}),phone:form.phone.trim(),address:form.address.trim(),city:form.city.trim(),...(form.postalCode.trim()?{postalCode:form.postalCode.trim()}:{})},...(promoCode?{promoCode}:{})});
-  const formValid = form.email.includes("@") && form.phone.trim().length >= 8 && form.address.trim().length >= 8 && form.city.trim().length >= 2;
-  const quote=quotation?.body===requestBody?quotation.value:null;
-  const quoteError=quotation?.body===requestBody?quotation.error:null;
+  const checkoutCity = coveredCities.find(city => city.toLowerCase() === form.city.trim().toLowerCase()) ?? form.city.trim();
+  const cartLines = lines.map(({ line }) => ({ productId: line.productId, sizeId: line.sizeId, quantity: line.quantity }));
+  const delivery = {
+    ...(form.name.trim() ? { name: form.name.trim() } : {}),
+    phone: form.phone.trim(),
+    address: form.address.trim(),
+    city: checkoutCity,
+    ...(form.postalCode.trim() ? { postalCode: form.postalCode.trim() } : {}),
+    ...(pin ? { pin } : {}),
+  };
+  const requestBody = JSON.stringify({
+    lines: cartLines,
+    customerEmail: form.email.trim(),
+    ...(delivery.name ? { customerName: delivery.name } : {}),
+    delivery,
+    ...(promoCode ? { promoCode } : {}),
+  });
+  const formValid = form.email.includes("@") && delivery.phone.length >= 8 && delivery.address.length >= 8 && checkoutCity.length >= 2;
+  const quoteKey = JSON.stringify([quoteRevision, requestBody]);
+  const quote = quotation?.body === quoteKey ? quotation.value : null;
+  const quoteError = quotation?.body === quoteKey ? quotation.error : null;
   const recover=useCallback(async()=>{
     let attemptKey:string|null=null;
     try{const held=JSON.parse(localStorage.getItem(CHECKOUT_ATTEMPT_STORAGE_KEY)??"null");if(typeof held?.key==="string")attemptKey=held.key;}catch{/* Server-owned current attempt is still recoverable. */}
@@ -134,75 +149,22 @@ export function CheckoutView() {
     if(!trimmed)return null;
     return coveredCitiesRef.current.find((covered)=>covered.toLowerCase()===trimmed.toLowerCase())??trimmed;
   },[]);
-  /** Shared location fill for GPS, pin moves, and address-search picks: fills
-   *  editable suggestions only (never blanks existing input), shows the pin,
-   *  and reports what was filled. Nothing is ever submitted automatically. */
-  const fillFromLocation=useCallback((preview:LocationPreview,note:string|null)=>{
-    setForm(form=>{
-      const city=canonicalCity(preview.address?.city);
-      return {...form,address:preview.label?.trim()||form.address,...(city?{city}:{}),...(preview.address?.postalCode?.trim()?{postalCode:preview.address.postalCode.trim()}:{})};
-    });
-    setMapPoint({latitude:preview.latitude,longitude:preview.longitude});
-    if(note!==null)setLocationNote(note);
-  },[canonicalCity]);
-  /** Geolocation → server reverse-geocode → fill editable address suggestions. */
-  const applyLocationPreview=useCallback(async(preview:LocationPreview|null,accuracyMeters?:number)=>{
-    if(!preview){setLocationNote("Lokasi belum dapat dikenali. Isi alamat manual tetap bisa.");return;}
-    fillFromLocation(preview,`Lokasi terdeteksi${typeof accuracyMeters==="number"&&Number.isFinite(accuracyMeters)?` (±${Math.round(accuracyMeters)} m)`:""}. Alamat, kota, dan kode pos sudah diisi — periksa kembali.`);
-  },[fillFromLocation]);
-  const activateLocation=useCallback(async()=>{
-    setLocationNote(null);
-    if(locating)return;
-    if(typeof navigator==="undefined"||!navigator.geolocation){setLocationNote("Perangkat tidak mendukung deteksi lokasi.");return;}
-    setLocating(true);
-    navigator.geolocation.getCurrentPosition(async position=>{
-      try{
-        const preview=await customerRequest<LocationPreview|null>("/api/locations/reverse-geocode","POST",{latitude:position.coords.latitude,longitude:position.coords.longitude});
-        await applyLocationPreview(preview,position.coords.accuracy);
-      }catch{
-        setLocationNote("Lokasi belum dapat dikenali. Isi alamat manual tetap bisa.");
-      }finally{setLocating(false);}
-    },()=>{setLocating(false);setLocationNote("Izin lokasi ditolak. Isi alamat manual tetap bisa.");},{enableHighAccuracy:true,timeout:8000,maximumAge:0});
-  },[applyLocationPreview,locating]);
-  const moveMapPin=useCallback(async(point:DeliveryMapPoint)=>{
-    setMapPoint(point);
-    try{
-      const preview=await customerRequest<LocationPreview|null>("/api/locations/reverse-geocode","POST",{latitude:point.latitude,longitude:point.longitude});
-      if(preview)fillFromLocation(preview,null);
-    }catch{/* Pin moves keep the last recognized address; manual edit remains. */}
-  },[fillFromLocation]);
-  /** Places autocomplete search: the GPS alternative for customers who decline
-   *  the location permission. One Places session (UUID) spans
-   *  autocomplete→details and is retired after a pick. */
-  const chooseSuggestion=useCallback(async(suggestion:{id:string;label:string})=>{
-    setSuggestions([]);setAddressQuery(suggestion.label);
-    try{
-      const selection=await customerRequest<LocationPreview|null>("/api/locations/details","POST",{placeId:suggestion.id,sessionToken:placesSessionRef.current??crypto.randomUUID()});
-      placesSessionRef.current=null;
-      if(selection)fillFromLocation(selection,"Alamat terpilih dari pencarian. Alamat, kota, dan kode pos sudah diisi — periksa kembali.");
-      else setLocationNote("Detail alamat belum dapat diambil. Isi alamat manual tetap bisa.");
-    }catch{setLocationNote("Detail alamat belum dapat diambil. Isi alamat manual tetap bisa.");}
-  },[fillFromLocation]);
-  useEffect(()=>{
-    if(searchUnavailable)return;
-    const query=addressQuery.trim();
-    // All state resets ride the async boundary (no synchronous setState inside
-    // the effect body), matching the rates-effect pattern.
-    let active=true;
-    const timer=setTimeout(()=>{void (async()=>{
-      if(query.length<3){if(active)setSuggestions([]);return;}
-      try{
-        placesSessionRef.current??=crypto.randomUUID();
-        const result=await customerRequest<{id:string;label:string}[]>("/api/locations/autocomplete","POST",{query,sessionToken:placesSessionRef.current});
-        if(active)setSuggestions(Array.isArray(result)?result.slice(0,5):[]);
-      }catch{
-        if(active){setSuggestions([]);setSearchUnavailable(true);}
-      }
-    })();},400);
-    return()=>{active=false;clearTimeout(timer);};
-  },[addressQuery,searchUnavailable]);
-  /** Explicit saved-address pick: fills every delivery field (and drops the
-   *  saved pin, if any) from one account record — the customer's one-tap full
+  const confirmLocation = (
+    confirmed: DeliveryPinInput | null,
+    selection?: { label: string; address?: Partial<Pick<DeliveryAddressInput, "city" | "postalCode">> },
+  ) => {
+    setPin(confirmed);
+    setQuoteRevision(value => value + 1);
+    if (!selection) return;
+    setSelectedAddressId(null);
+    setForm(current => ({
+      ...current,
+      address: selection.label.trim().length <= 240 ? selection.label.trim() : "",
+      city: canonicalCity(selection.address?.city) ?? "",
+      postalCode: selection.address?.postalCode?.trim() ?? "",
+    }));
+  };
+  /** Explicit saved-address pick: fills the delivery fields from one account record — the customer's one-tap full
    *  fill for logged-in users. Manual edits afterwards stay free-form. */
   const applySavedAddress=useCallback((row:SavedAddress)=>{
     setForm(form=>({...form,
@@ -211,9 +173,10 @@ export function CheckoutView() {
       address:row.address.fullAddress?.trim()||form.address,
       city:canonicalCity(row.address.city)??form.city,
       postalCode:row.address.postalCode?.trim()||form.postalCode}));
-    if(row.pin&&Number.isFinite(row.pin.latitude)&&Number.isFinite(row.pin.longitude))setMapPoint({latitude:row.pin.latitude,longitude:row.pin.longitude});
+    setPin(null);
+    setQuoteRevision(value => value + 1);
+    setPickerRevision(value => value + 1);
     setSelectedAddressId(row.id);
-    setLocationNote("Alamat tersimpan dipilih. Periksa kembali lalu lanjutkan.");
   },[canonicalCity]);
   // Logged-in convenience: load saved addresses once; the DEFAULT address
   // auto-applies on load (fill-empty-only, so nothing typed is overwritten) —
@@ -223,7 +186,11 @@ export function CheckoutView() {
     void (async()=>{
       const response=await fetch("/api/auth/session",{cache:"no-store"}).catch(()=>null);
       const payload=await response?.json().catch(()=>null);
-      if(!active||!response?.ok||payload?.data?.authenticated!==true)return;
+      if(!active||!response?.ok)return;
+      setMapsAvailable(payload?.data?.mapsAvailable === true);
+      if(payload?.data?.authenticated!==true)return;
+      const email = payload.data.user?.email;
+      if (typeof email === "string") setForm(current => current.email ? current : { ...current, email });
       const addressesResponse=await fetch("/api/account/addresses",{cache:"no-store"}).catch(()=>null);
       const addressesPayload=await addressesResponse?.json().catch(()=>null);
       if(!active||!addressesResponse?.ok||addressesPayload?.ok!==true||!Array.isArray(addressesPayload.data))return;
@@ -231,14 +198,14 @@ export function CheckoutView() {
         if(typeof entry!=="object"||entry===null)return null;
         const record=entry as Record<string,unknown>;
         const address=typeof record.address==="object"&&record.address!==null?record.address as Record<string,unknown>:null;
-        const pin=typeof record.pin==="object"&&record.pin!==null?record.pin as Record<string,unknown>:null;
         const text=(value:unknown)=>typeof value==="string"?value.trim():"";
         if(typeof record.id!=="string"||!address)return null;
-        const saved:SavedAddress={id:record.id,isDefault:record.isDefault===true,pin:null,
+        const point = record.pin as Partial<OrderDeliveryPoint> | null | undefined;
+        const pin = point && typeof point.latitude === "number" && typeof point.longitude === "number" &&
+          Math.abs(point.latitude) <= 90 && Math.abs(point.longitude) <= 180
+          ? { latitude: point.latitude, longitude: point.longitude } : null;
+        return {id:record.id,isDefault:record.isDefault===true,pin,
           address:{recipientName:text(address.recipientName),recipientPhone:text(address.recipientPhone),fullAddress:text(address.fullAddress),city:text(address.city),postalCode:text(address.postalCode)}};
-        const latitude=Number(pin?.latitude),longitude=Number(pin?.longitude);
-        if(Number.isFinite(latitude)&&Number.isFinite(longitude))saved.pin={latitude,longitude};
-        return saved;
       }).filter((row):row is SavedAddress=>row!==null);
       if(!active||rows.length===0)return;
       setSavedAddresses(rows);
@@ -251,7 +218,6 @@ export function CheckoutView() {
         ...(form.city.trim()===""&&preferred.address.city?{city:canonicalCity(preferred.address.city)??preferred.address.city}:{}),
         ...(form.postalCode.trim()===""&&preferred.address.postalCode?{postalCode:preferred.address.postalCode}:{})}));
       setSelectedAddressId(preferred.id);
-      if(preferred.pin)setMapPoint({latitude:preferred.pin.latitude,longitude:preferred.pin.longitude});
     })();
     return()=>{active=false;};
   },[canonicalCity]);
@@ -279,29 +245,43 @@ export function CheckoutView() {
     const abort=new AbortController();
     const timer=setTimeout(()=>{void fetch("/api/checkout/quote",{method:"POST",headers:{"content-type":"application/json"},body:requestBody,cache:"no-store",signal:abort.signal}).then(async response=>{
       const result=await response.json();if(abort.signal.aborted)return;
-      setQuotation({body:requestBody,value:response.ok&&result.ok?result.data:null,error:response.ok&&result.ok?null:"Harga, promo, atau pengiriman belum dapat diverifikasi."});
-    }).catch(()=>{if(!abort.signal.aborted)setQuotation({body:requestBody,value:null,error:"Ringkasan checkout belum dapat diperoleh."});});},250);
+      const success = response.ok && result.ok;
+      const error = result.code === "DELIVERY_PIN_INVALID" ? PIN_RECONFIRM : "Harga, promo, atau pengiriman belum dapat diverifikasi.";
+      setQuotation({body:quoteKey,value:success?result.data:null,error:success?null:error});
+    }).catch(()=>{if(!abort.signal.aborted)setQuotation({body:quoteKey,value:null,error:"Ringkasan checkout belum dapat diperoleh."});});},250);
     return()=>{abort.abort();clearTimeout(timer);};
-  },[requestBody,formValid,lines.length]);
-  // Fetch server courier rates only when the quote says the destination is not
-  // free-covered: a paid provider call must never run per keystroke, and the
-  // server reuses stored quotes while they stay valid. All state resets ride
-  // the async boundary (no synchronous setState inside the effect).
-  const cartLinesJson=JSON.stringify(lines.map(({line})=>({productId:line.productId,sizeId:line.sizeId,quantity:line.quantity})));
-  const ratesGate=formValid&&lines.length>0&&form.postalCode.trim()!==""&&quote!==null&&!quote.shippingAvailable&&quote.stockAvailable;
-  const ratesKey=`${ratesGate}|${cartLinesJson}|${form.phone.trim()}|${form.address.trim()}|${form.city.trim()}|${form.postalCode.trim()}`;
-  useEffect(()=>{
-    if(!ratesGate)return;
-    const abort=new AbortController();
-    const timer=setTimeout(()=>{void fetch("/api/shipping/rates",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({lines:JSON.parse(cartLinesJson),delivery:{phone:form.phone.trim(),address:form.address.trim(),city:form.city.trim(),postalCode:form.postalCode.trim()}}),cache:"no-store",signal:abort.signal}).then(async response=>{
-      const result=await response.json();if(abort.signal.aborted)return;
-      const shipping=result?.ok?result.data?.shipping:null;
-      if(shipping?.mode==="courier"&&Array.isArray(shipping.options)&&shipping.options.length>0){
-        setDeliveryOptions(shipping.options);setSelectedQuoteId(shipping.options[0].quoteId);setDeliveryNote(null);
-      }else{setDeliveryOptions([]);setSelectedQuoteId(null);setDeliveryNote(shipping?.reason==="missing_postal_code"?"Kode pos diperlukan untuk menghitung ongkir.":"Belum ada layanan kurir untuk alamat ini.");}
-    }).catch(()=>{if(!abort.signal.aborted){setDeliveryOptions([]);setSelectedQuoteId(null);setDeliveryNote("Opsi pengiriman belum dapat diperoleh.");}});},300);
-    return()=>{abort.abort();clearTimeout(timer);};
-  },[ratesKey,ratesGate,cartLinesJson,form.phone,form.address,form.city,form.postalCode]);
+  },[requestBody,quoteKey,formValid,lines.length]);
+  const needsCourier = Boolean(formValid && lines.length && quote?.stockAvailable && !quote.shippingAvailable);
+  const ratesBody = JSON.stringify({ lines: cartLines, delivery });
+  const ratesKey = needsCourier && (delivery.postalCode || pin) ? JSON.stringify([quoteRevision, ratesBody]) : null;
+  const currentRates = ratesKey !== null && rates?.key === ratesKey ? rates : null;
+  const deliveryOptions = currentRates?.options ?? [];
+  const deliveryNote = needsCourier && !ratesKey ? "Masukkan kode pos untuk menghitung ongkir." : currentRates?.note;
+  useEffect(() => {
+    if (!ratesKey) return;
+    const abort = new AbortController();
+    const timer = setTimeout(() => {
+      void fetch("/api/shipping/rates", {
+        method: "POST", headers: { "content-type": "application/json" }, body: ratesBody, cache: "no-store", signal: abort.signal,
+      }).then(async response => {
+        const result = await response.json();
+        if (abort.signal.aborted) return;
+        if (response.ok && result.ok && result.data?.shipping?.mode === "courier" && Array.isArray(result.data.shipping.options)) {
+          const options: DeliveryOption[] = result.data.shipping.options;
+          setRates({ key: ratesKey, options, note: null });
+          setSelectedQuoteId(options[0]?.quoteId ?? null);
+          return;
+        }
+        const note = result.code === "DELIVERY_PIN_INVALID" ? PIN_RECONFIRM
+          : result.data?.shipping?.reason === "missing_postal_code" ? "Masukkan kode pos untuk menghitung ongkir."
+          : "Belum ada layanan kurir untuk alamat ini.";
+        setRates({ key: ratesKey, options: [], note });
+      }).catch(() => {
+        if (!abort.signal.aborted) setRates({ key: ratesKey, options: [], note: "Opsi pengiriman belum dapat diperoleh." });
+      });
+    }, 300);
+    return () => { abort.abort(); clearTimeout(timer); };
+  }, [ratesKey, ratesBody]);
 
   if (!hydrated) return <div className="checkout-page" aria-busy="true"><p className="cart-loading">Memuat checkout…</p></div>;
 
@@ -315,25 +295,31 @@ export function CheckoutView() {
   }
 
   const subtotal = quote?.subtotalAmount??lines.reduce((sum,item)=>sum+item.lineTotal,0);
-  const selectedOption=selectedQuoteId&&deliveryOptions?deliveryOptions.find(option=>option.quoteId===selectedQuoteId)??null:null;
+  const selectedOption = deliveryOptions.find(option => option.quoteId === selectedQuoteId) ?? null;
   const courierShippingIdr=selectedOption?selectedOption.totalShippingIdr:null;
   const canPay=admission==="enabled"&&!!quote?.stockAvailable&&(!!quote?.shippingAvailable||courierShippingIdr!==null)&&(typeof quote?.totalAmount==="number"||courierShippingIdr!==null);
   const displayShipping=quote?.shippingAvailable?quote.shippingAmount:courierShippingIdr;
   const total=quote?(quote.totalAmount??(courierShippingIdr!==null?subtotal-(quote.discountAmount??0)+courierShippingIdr:null)):null;
   const hasFlour=lines.some(({line})=>line.productId==="flour");
   const submit=async(event?:React.FormEvent)=>{
-    event?.preventDefault();if(!formValid||!canPay||phase==="creating"||phase==="redirecting")return;
-    setPhase("creating");setErrorMessage(null);let submitted=false;
+    event?.preventDefault();
+    if (submitting.current || !formValid || !canPay || phase === "redirecting") return;
+    submitting.current = true;
+    setPhase("creating");setErrorMessage(null);setSupportTrace(null);let submitted=false;
     try{
       const ready=await(sessionReadyRef.current??=withCheckoutLock(prepareCheckoutSession));
-      if(!ready.ready||ready.admission!=="enabled"){setAdmission("disabled");setPhase("unavailable");return;}
+      if(!ready.ready||ready.admission!=="enabled"){setAdmission(ready.ready ? "disabled" : "unavailable");setPhase("unavailable");return;}
       await withCheckoutLock(async()=>{
         if(await recover())return;
         if(localStorage.getItem(CHECKOUT_ATTEMPT_STORAGE_KEY)){setPhase("unknown");return;}
         const attempt=await storedAttemptForRequest(localStorage,requestBody,crypto.randomUUID());attemptRef.current=attempt;
+        const trace = crypto.randomUUID();
+        setSupportTrace(trace);
         submitted=true;
-        const response=await fetch("/api/checkout",{method:"POST",headers:{"content-type":"application/json","idempotency-key":attempt.key},body:JSON.stringify({...JSON.parse(requestBody),...(selectedQuoteId?{shippingQuoteId:selectedQuoteId}:{})}),cache:"no-store",signal:timeoutSignal(20000)});
+        const response=await fetch("/api/checkout",{method:"POST",headers:{"content-type":"application/json","idempotency-key":attempt.key,"x-request-id":trace},body:JSON.stringify({...JSON.parse(requestBody),...(selectedOption?{shippingQuoteId:selectedOption.quoteId}:{})}),cache:"no-store",signal:timeoutSignal(20000)});
         const payload=await response.json().catch(()=>null);const outcome=classifyCheckoutResponse(response.status,payload);
+        const responseId = response.headers.get("x-request-id");
+        if (responseId && /^[A-Za-z0-9_-]{1,64}$/.test(responseId)) setSupportTrace(responseId);
         if(outcome==="redirect"){
           if(typeof payload.data.checkoutToken==="string")localStorage.setItem(CHECKOUT_ATTEMPT_STORAGE_KEY,JSON.stringify({...attempt,checkoutToken:payload.data.checkoutToken}));
           trackEvent("add_payment_info",{item_count:count,value:payload.data.totalAmount});setMode("live");setPhase("redirecting");window.location.assign(payload.data.redirectUrl);return;
@@ -341,28 +327,35 @@ export function CheckoutView() {
         if(outcome==="pending"){setPhase("unknown");return;}
         if(outcome==="unavailable"){localStorage.removeItem(CHECKOUT_ATTEMPT_STORAGE_KEY);setPhase("unavailable");setAdmission("disabled");return;}
         if(outcome==="preview"){localStorage.removeItem(CHECKOUT_ATTEMPT_STORAGE_KEY);setMode("preview");setPhase("form");return;}
-        if(outcome==="quote_stale"){
+        if(outcome==="quote_stale"||outcome==="shipping_unavailable"){
           localStorage.removeItem(CHECKOUT_ATTEMPT_STORAGE_KEY);setPhase("form");
-          setSelectedQuoteId(null);setDeliveryOptions(null);
-          setErrorMessage("Opsi pengiriman sudah berubah. Silakan pilih ulang layanan kurir lalu bayar lagi.");return;
+          setQuoteRevision(value => value + 1);
+          setErrorMessage(outcome==="shipping_unavailable" ? "Pengiriman belum tersedia untuk alamat ini. Periksa kota dan kode pos." : "Opsi pengiriman sudah berubah. Pilih ulang layanan kurir.");return;
         }
-        if(outcome==="sold_out"||outcome==="invalid"){
-          if(!await recover())localStorage.removeItem(CHECKOUT_ATTEMPT_STORAGE_KEY);
-          setPhase(outcome==="sold_out"?"stock_unavailable":"error");setErrorMessage(outcome==="sold_out"?"Stok item berubah. Keranjang tetap tersimpan; periksa varian dan jumlahnya.":"Data checkout belum valid. Periksa kembali isian Anda.");return;
+        if(outcome==="sold_out"||outcome==="invalid"||outcome==="provider_refused"){
+          if (await recover()) return;
+          localStorage.removeItem(CHECKOUT_ATTEMPT_STORAGE_KEY);
+          setPhase(outcome==="sold_out"?"stock_unavailable":"error");setErrorMessage(outcome==="sold_out"?"Stok item berubah. Keranjang tetap tersimpan; periksa varian dan jumlahnya.":outcome==="provider_refused"?"Penyedia pembayaran menolak permintaan. Hubungi Yubie jika masalah berulang.":payload?.code === "DELIVERY_PIN_INVALID" ? PIN_RECONFIRM : "Data checkout belum valid. Periksa kembali isian Anda.");return;
         }
         setPhase("unknown");
       });
     }catch{
       setPhase(submitted||attemptRef.current?"unknown":"unavailable");
       if(!submitted&&!attemptRef.current)setErrorMessage("Sesi checkout belum dapat disiapkan. Pesanan belum dikirim.");
+    } finally {
+      submitting.current = false;
     }
   };
 
   const busy = phase === "creating" || phase === "redirecting";
-  // Maps-first: there is NO manual city field. The city is filled by GPS, the
-  // address search, or a saved account address (canonicalized onto the exact
-  // approved coverage string); the free-ongkir hint below reflects it.
   const coveredCityMatch = coveredCities.find((city) => city.toLowerCase() === form.city.trim().toLowerCase()) ?? null;
+  const editDestination = (field: "address" | "city" | "postalCode", value: string) => {
+    setForm(current => ({ ...current, [field]: value }));
+    setSelectedAddressId(null);
+    setPin(null);
+    setQuoteRevision(revision => revision + 1);
+    setPickerRevision(revision => revision + 1);
+  };
 
   return <div className="checkout-page">
     <header><span className="eyebrow">CHECKOUT</span><h1>Checkout</h1></header>
@@ -373,7 +366,7 @@ export function CheckoutView() {
           <p>Pesanan telah divalidasi, tetapi halaman pembayaran belum dibuat karena konfigurasi pembayaran produksi belum aktif.</p>
           {hasFlour && <PurchaseOptions productSlug="yubie-flour" productId="flour" placement="checkout" />}
         </div>}
-        {(admission==="disabled"||admission==="unavailable"||phase==="unavailable")&&<div className="checkout-status" role="status"><strong>Checkout belum tersedia.</strong><p>Pembayaran baru belum dibuka. Isi keranjang tetap tersimpan. Status pesanan yang sudah ada tetap dapat diperiksa.</p><button className="button warm" type="button" onClick={()=>window.location.reload()}>Periksa ketersediaan</button></div>}
+        {(admission==="disabled"||admission==="unavailable"||phase==="unavailable")&&<div className="checkout-status" role="status"><strong>Pembayaran belum tersedia.</strong><p>{admission === "disabled" ? "Pembayaran baru belum dibuka." : "Ketersediaan pembayaran belum dapat diperiksa."} Isi keranjang tetap tersimpan. Status pesanan yang sudah ada tetap dapat diperiksa.</p><button className="button warm" type="button" onClick={()=>window.location.reload()}>Periksa ketersediaan</button></div>}
         {phase==="exception"&&<div className="checkout-status" role="alert"><strong>Status pesanan perlu ditinjau.</strong><p>Jangan membuat pembayaran baru. Tim Yubie perlu merekonsiliasi percobaan yang sudah ada.</p></div>}
         {(phase === "pending"||phase==="unknown") && <div className="checkout-status" role="status">
           <strong>Status pembayaran belum dapat dipastikan.</strong>
@@ -405,26 +398,16 @@ export function CheckoutView() {
                 </li>)}
               </ul>
             </div>}
-            <label>Nama penerima<input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} autoComplete="name" /></label>
-            <label>No. WhatsApp<input type="tel" inputMode="tel" value={form.phone} onChange={(event) => setForm({ ...form, phone: event.target.value })} autoComplete="tel" required /></label>
-            <button type="button" className="button warm location-activate" onClick={()=>void activateLocation()} disabled={locating||busy}>{locating?"Mendeteksi lokasi…":"📍 Aktifkan lokasi saya"}</button>
-            {locationNote&&<p className="checkout-note" role="status">{locationNote}</p>}
-            {!searchUnavailable
-              ? <div className="address-search">
-                  <input value={addressQuery} onChange={(event)=>setAddressQuery(event.target.value)} placeholder="Cari alamat (mis. Jl. Raya Cibinong)…" aria-label="Cari alamat pengiriman" autoComplete="off" onKeyDown={(event)=>{
-                    if(event.key==="Enter"){event.preventDefault();if(suggestions[0])void chooseSuggestion(suggestions[0]);}
-                    else if(event.key==="Escape"){setSuggestions([]);setAddressQuery("");}
-                  }} />
-                  {suggestions.length>0&&<ul className="address-suggestions" role="listbox" aria-label="Saran alamat">
-                    {suggestions.map(suggestion=><li key={suggestion.id} role="option" aria-selected={false}><button type="button" onClick={()=>void chooseSuggestion(suggestion)}>{suggestion.label}</button></li>)}
-                  </ul>}
-                </div>
-              : <p className="checkout-note" role="status">Layanan pencarian alamat belum aktif. Gunakan tombol lokasi di atas atau isi alamat manual.</p>}
-            {mapPoint&&<DeliveryMap point={mapPoint} onChange={(point)=>void moveMapPin(point)} />}
-            <label className="wide">Alamat lengkap<textarea rows={3} value={form.address} onChange={(event) => setForm({ ...form, address: event.target.value })} autoComplete="street-address" required /></label>
-            <label>Kode pos<input value={form.postalCode} onChange={(event) => setForm({ ...form, postalCode: event.target.value })} inputMode="numeric" autoComplete="postal-code" /></label>
-            {/* No manual city field: the city arrives from GPS, address search,
-                or a saved address; free/courier pricing is derived server-side. */}
+            <LocationPicker key={pickerRevision} available={mapsAvailable} pin={pin} savedPoint={savedAddresses?.find(row => row.id === selectedAddressId)?.pin} onConfirm={confirmLocation} manualId="checkout-address" />
+            <label>No. WhatsApp<input type="tel" inputMode="tel" maxLength={24} value={form.phone} onChange={event => setForm({ ...form, phone: event.target.value })} autoComplete="tel" required /></label>
+            <details className="wide">
+              <summary>Detail tambahan</summary>
+              <label>Nama penerima<input value={form.name} onChange={event => setForm({ ...form, name: event.target.value })} autoComplete="name" maxLength={80} /></label>
+            </details>
+            <label className="wide">Alamat lengkap<textarea id="checkout-address" rows={3} maxLength={240} value={form.address} onChange={event => editDestination("address", event.target.value)} autoComplete="street-address" required /></label>
+            <label>Kode pos<input value={form.postalCode} maxLength={12} onChange={event => editDestination("postalCode", event.target.value)} inputMode="numeric" autoComplete="postal-code" /></label>
+            <label>Kota / Kabupaten<input list="checkout-covered-cities" value={form.city} onChange={event => editDestination("city", event.target.value)} onBlur={() => setForm(current => ({ ...current, city: canonicalCity(current.city) ?? "" }))} autoComplete="address-level2" maxLength={80} required /></label>
+            <datalist id="checkout-covered-cities">{[...new Set(coveredCities)].map(city => <option key={city} value={city} />)}</datalist>
             <small className="city-hint wide" role="status">
               {form.city.trim()===""
                 ? "Kota pengiriman terisi otomatis dari lokasi, pencarian alamat, atau alamat tersimpan di atas."
@@ -434,7 +417,7 @@ export function CheckoutView() {
                     ? "Gratis ongkir berlaku untuk kota tertentu — ketersediaan diverifikasi otomatis dari alamat Anda."
                     : `Gratis ongkir (Rp0) saat ini tersedia untuk: ${coveredCities.join(", ")}. Di luar area itu, ongkir kurir dihitung otomatis dari alamat lengkap.`}
             </small>
-            {deliveryOptions!==null&&deliveryOptions.length>0&&<div className="courier-options" role="radiogroup" aria-label="Pilihan layanan kurir">
+            {deliveryOptions.length>0&&<div className="courier-options" role="radiogroup" aria-label="Pilihan layanan kurir">
               {deliveryOptions.map(option=><label key={option.quoteId} className="courier-option">
                 <input type="radio" name="yubie-courier" checked={selectedQuoteId===option.quoteId} onChange={()=>setSelectedQuoteId(option.quoteId)} />
                 <span className="courier-name">{option.courierServiceName??option.courierServiceCode}{option.courierCompany?` · ${option.courierCompany}`:""}</span>
@@ -442,7 +425,7 @@ export function CheckoutView() {
                 <span className="courier-price">{formatRupiah(option.totalShippingIdr)}</span>
               </label>)}
             </div>}
-            {deliveryOptions!==null&&deliveryOptions.length===0&&deliveryNote&&<p className="checkout-note" role="status">{deliveryNote}</p>}
+            {deliveryNote&&<p className="checkout-note" role="status">{deliveryNote}</p>}
           </fieldset>
           <fieldset disabled={busy}>
             <legend>3 · Pembayaran</legend>
@@ -451,7 +434,6 @@ export function CheckoutView() {
           </fieldset>
           {(errorMessage||quoteError)&&<p className="checkout-error" role="alert">{errorMessage??quoteError}</p>}
           {quote&&!quote.stockAvailable&&<p role="status">Stok item belum tersedia atau belum terverifikasi.</p>}
-          {quote&&!quote.shippingAvailable&&deliveryOptions!==null&&deliveryOptions.length===0&&<p role="status">Pengiriman ke tujuan ini belum disetujui.</p>}
           <button className="button primary full" type="submit" disabled={!formValid || !canPay || busy}>
             {busy ? "Menyiapkan pembayaran…" : total===null?"Pembayaran belum tersedia":`Bayar ${formatRupiah(total)} →`}
           </button>
@@ -469,10 +451,11 @@ export function CheckoutView() {
         {!!quote?.discountAmount&&<div className="discount-row"><span>Diskon terverifikasi <button type="button" onClick={clearPromo}>Hapus</button></span><span>−{formatRupiah(quote.discountAmount)}</span></div>}
         {displayShipping!==null&&displayShipping!==undefined&&<div><span>Ongkir</span><span>{displayShipping===0?"Gratis":formatRupiah(displayShipping)}</span></div>}
         <div className="total"><span>Total final</span><span>{total===null?"Belum tersedia":formatRupiah(total)}</span></div>
-        {quote?.shippingAvailable&&quote.shippingAmount===0&&total!==null&&<p className="checkout-note free-shipping" role="status">🚚 Gratis ongkir ke {form.city.trim()} — termasuk dalam total.</p>}
+        {quote?.shippingAvailable&&quote.shippingAmount===0&&total!==null&&<p className="checkout-note free-shipping" role="status">🚚 Gratis ongkir ke {checkoutCity} — termasuk dalam total.</p>}
         <p>Ongkir dan total final diverifikasi oleh server sebelum halaman pembayaran dibuat.</p>
         <Link className="button warm full" href="/cart">Kembali ke keranjang</Link>
       </aside>
     </div>
+    {supportTrace && phase !== "redirecting" && <p className="checkout-note">Kode bantuan: {supportTrace}</p>}
   </div>;
 }

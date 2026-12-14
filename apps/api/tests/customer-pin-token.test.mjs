@@ -10,3 +10,12 @@ test('country-selection proof is bound to point and browser, expires, and cannot
  assert.equal(verifyCustomerPin({...point,validationToken:validationToken+'x'},browser,ctx),false);
  now+=300_001;assert.equal(verifyCustomerPin({...point,validationToken},browser,ctx),false);
 });
+
+test("checkout proof binds the point to the provider's city for coverage", () => {
+  const ctx = { clock: { now: () => "2026-10-23T12:00:00.000Z" } };
+  const point = { latitude: -6.9, longitude: 107.6, source: "map", confirmed: true };
+  const browser = "synthetic-browser-binding";
+  const validationToken = issueCustomerPinToken({ ...point, address: { city: "Kota Bandung" } }, browser, ctx);
+  assert.equal(verifyCustomerPin({ ...point, validationToken }, browser, ctx, "  KOTA BANDUNG "), true);
+  assert.equal(verifyCustomerPin({ ...point, validationToken }, browser, ctx, "Kabupaten Bogor"), false);
+});

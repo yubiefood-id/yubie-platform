@@ -23,10 +23,12 @@ const DETAILS = {
 
 test.beforeEach(async ({ page, context }) => {
   await syntheticCommerceReads(context);
+  await context.route("https://maps.googleapis.com/maps/api/js?**", route => route.abort());
   await page.addInitScript(() => sessionStorage.setItem("yubie.promo.dismissed.v1", "1"));
   await page.route("**/api/auth/session", async (route) => {
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, data: { authenticated: false, csrfToken: "0".repeat(64), mapsAvailable: true } }) });
   });
+  await page.route("**/api/locations/confirm", route => route.fulfill({ json: { ok: true, data: { validationToken: "synthetic-proof", selection: DETAILS.data } } }));
   await page.route("**/api/shipping/coverage", async (route) => {
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, data: { policies: [{ policy: "free_promotional", amount: 0, cities: ["Kabupaten Bogor"] }] } }) });
   });
@@ -53,15 +55,17 @@ test("searching an address and picking a suggestion fills every delivery field",
   });
   await openCheckout(page);
 
-  const search = page.getByRole("textbox", { name: "Cari alamat pengiriman" });
+  await page.getByRole("button", { name: "Cari alamat di Google Maps" }).click();
+  const search = page.getByLabel("Cari lokasi di Indonesia");
   await search.fill("Jl. Raya Cibinong");
-  await page.getByRole("listbox", { name: "Saran alamat" }).waitFor();
-  await page.getByRole("option").first().click();
+  await page.getByRole("list", { name: "Hasil pencarian lokasi" }).waitFor();
+  await page.getByRole("list", { name: "Hasil pencarian lokasi" }).getByRole("button").first().click();
+  await expect(page.getByLabel("Alamat lengkap")).toHaveValue("");
+  await page.getByRole("button", { name: "Konfirmasi titik pengiriman" }).click();
 
   await expect(page.getByRole("textbox", { name: "Alamat lengkap" })).toHaveValue(/Jl\. Raya Cibinong No\. 1/);
   await expect(page.getByRole("textbox", { name: "Kode pos" })).toHaveValue("16911");
-  await expect(page.getByText(/Alamat terpilih dari pencarian/)).toBeVisible();
-  await expect(page.getByRole("combobox", { name: "Kota", exact: true })).toHaveCount(0);
+  await expect(page.getByLabel("Kota / Kabupaten")).toHaveValue("Kabupaten Bogor");
   await expect(page.getByText(/🚚 Gratis ongkir — pengiriman ke Kabupaten Bogor gratis \(Rp0\)/)).toBeVisible();
 });
 
@@ -78,13 +82,18 @@ test("Enter inside the search box picks a suggestion and never submits a payment
   // Make the form fully payable first so Enter WOULD pay without the guard.
   await page.getByLabel("Email").fill("search-enter@example.invalid");
   await page.getByLabel("No. WhatsApp").fill("080000000000");
+  await page.getByLabel("Alamat lengkap").fill("Jl. Manual No. 1");
+  await page.getByLabel("Kota / Kabupaten").fill("Kabupaten Bogor");
+  await expect(page.getByRole("button", { name: /^Bayar Rp/ })).toBeEnabled();
 
-  const search = page.getByRole("textbox", { name: "Cari alamat pengiriman" });
+  await page.getByRole("button", { name: "Cari alamat di Google Maps" }).click();
+  const search = page.getByLabel("Cari lokasi di Indonesia");
   await search.fill("Jl. Raya Cibinong");
-  await page.getByRole("listbox", { name: "Saran alamat" }).waitFor();
+  await page.getByRole("list", { name: "Hasil pencarian lokasi" }).waitFor();
   await search.press("Enter");
 
-  await expect(page.getByRole("textbox", { name: "Alamat lengkap" })).toHaveValue(/Jl\. Raya Cibinong No\. 1/);
+  await expect(page.getByLabel("Alamat lengkap")).toHaveValue("Jl. Manual No. 1");
+  await expect(page.getByRole("button", { name: "Konfirmasi titik pengiriman" })).toBeVisible();
   expect(checkouts).toBe(0);
 });
 
@@ -94,9 +103,10 @@ test("when the location service is inactive the search degrades honestly and man
   });
   await openCheckout(page);
 
-  const search = page.getByRole("textbox", { name: "Cari alamat pengiriman" });
+  await page.getByRole("button", { name: "Cari alamat di Google Maps" }).click();
+  const search = page.getByLabel("Cari lokasi di Indonesia");
   await search.fill("Jl. Raya Cibinong");
-  await expect(page.getByText("Layanan pencarian alamat belum aktif. Gunakan tombol lokasi di atas atau isi alamat manual.")).toBeVisible();
+  await expect(page.getByText("Pencarian belum tersedia. Masukkan alamat secara manual.")).toBeVisible();
   await page.getByRole("textbox", { name: "Alamat lengkap" }).fill("Jl. Manual No. 9");
   await expect(page.getByRole("textbox", { name: "Alamat lengkap" })).toHaveValue("Jl. Manual No. 9");
 });
@@ -139,6 +149,7 @@ test("the account prefill never overwrites what the customer already typed", asy
     ] }) });
   });
   await openCheckout(page);
+  await page.getByText("Detail tambahan").click();
   await page.getByLabel("Nama penerima").fill("Nama Saya Sendiri");
   releaseAddresses!();
 
