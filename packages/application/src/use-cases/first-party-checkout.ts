@@ -168,7 +168,7 @@ function outcomeResult(outcome: StoredCheckoutOutcome): CheckoutResult {
     return err({ code: "pending_reconciliation", message: outcome.message, retryable: true, requestId: "checkout" });
   }
   if (outcome.kind === "failure") {
-    const code = outcome.error.code === "validation" ? "validation" : "unavailable";
+    const code = outcome.error.code === "payment_create_refused" || outcome.error.code === "validation" ? outcome.error.code : "unavailable";
     return err({ code, message: outcome.error.message, retryable: outcome.error.retryable, requestId: "checkout" });
   }
   return err({ code: "conflict", message: "Stored idempotent response unreadable; use a new Idempotency-Key.", retryable: false, requestId: "checkout" });
@@ -571,7 +571,7 @@ export async function createFirstPartyCheckout(
       // return the same failure instead of a fake success.
       const failure: StoredCheckoutOutcome = {
         kind: "failure",
-        error: { code: "validation", message: "Payment provider rejected the checkout request.", retryable: false },
+        error: { code: "payment_create_refused", message: "Payment provider rejected the checkout request.", retryable: false },
       };
       const confirmed = await deps.tx.run("checkout.provider_failed", async (repos) => {
         const fresh = await lockCheckout(repos, paymentIntent.id, orderId);
@@ -586,7 +586,7 @@ export async function createFirstPartyCheckout(
         return null;
       });
       if (confirmed) return outcomeResult(confirmed);
-      return err({ code: "validation", message: "Payment provider rejected the checkout request; nothing was charged. Retry with a new Idempotency-Key.", retryable: false, requestId: "checkout" });
+      return err({ ...failure.error, code: "payment_create_refused", requestId: "checkout", ...(session.error.providerHttpStatus !== undefined ? { providerHttpStatus: session.error.providerHttpStatus } : {}) });
     }
 
     // AMBIGUOUS create (timeout / unreachable / 5xx): a session may exist at
@@ -610,6 +610,7 @@ export async function createFirstPartyCheckout(
       message: pendingMessage,
       retryable: true,
       requestId: "checkout",
+      ...(session.error.providerHttpStatus !== undefined ? { providerHttpStatus: session.error.providerHttpStatus } : {}),
     });
   }
 

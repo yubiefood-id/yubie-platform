@@ -26,7 +26,11 @@ export interface OrderLineRecord {
   unitPrice: number;
 }
 
+/** Trusted shipping point. The browser validation receipt never enters an order. */
+export interface OrderDeliveryPoint { latitude: number; longitude: number; }
+
 export interface OrderDelivery {
+  pin?: OrderDeliveryPoint | undefined;
   name?: string | undefined;
   phone: string;
   address: string;

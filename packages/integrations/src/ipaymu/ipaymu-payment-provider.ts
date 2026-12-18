@@ -90,10 +90,10 @@ export class IpaymuPaymentProvider implements PaymentProviderPort {
       });
     }
     if (response.status >= 500 || response.status === 408 || response.status === 409 || response.status === 429) {
-      return err({ code: response.status === 408 ? "timeout" : "unavailable", message: "iPaymu create outcome is unknown.", retryable: true, requestId: "ipaymu" });
+      return err({ code: response.status === 408 ? "timeout" : "unavailable", message: "iPaymu create outcome is unknown.", retryable: true, requestId: "ipaymu", providerHttpStatus: response.status });
     }
     if (!response.ok) {
-      return err({ code: "validation", message: "iPaymu refused the payment create.", retryable: false, requestId: "ipaymu" });
+      return err({ code: "validation", message: "iPaymu refused the payment create.", retryable: false, requestId: "ipaymu", providerHttpStatus: response.status });
     }
     let parsed: unknown;
     try {

@@ -98,9 +98,10 @@ test("checkout responses map to UI outcomes; errors never fall back to preview",
   assert.equal(classifyCheckoutResponse(201, { data: { mode: "live" } }), "failed", "a 201 without a redirect is not a success");
 });
 
-test("disabled admission never tells a customer that a payment is pending", () => {
+test("checkout distinguishes admission, shipping and upstream refusal", () => {
   assert.equal(classifyCheckoutResponse(503, { code: "CHECKOUT_DISABLED" }), "unavailable");
-  assert.equal(classifyCheckoutResponse(503, { code: "SHIPPING_UNAVAILABLE" }), "unavailable");
+  assert.equal(classifyCheckoutResponse(503, { code: "SHIPPING_UNAVAILABLE" }), "shipping_unavailable");
+  assert.equal(classifyCheckoutResponse(400, { code: "PAYMENT_CREATE_REFUSED" }), "provider_refused");
 });
 
 test("login return path cannot become an external or script navigation", async () => {
