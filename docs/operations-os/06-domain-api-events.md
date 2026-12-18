@@ -99,3 +99,7 @@ If DB fails before durable capture, respond per contract as retryable; do not ac
 ## Migration and accounting example
 
 Add nullable/new fields or compatible tables, backfill idempotently, verify counts and invariant queries, then enforce constraints; test old to new and fresh install before release. Never run destructive rollback on a production DB. Synthetic sale: IDR 100000 product + 10000 shipping − 5000 discount = 105000 customer payment (tax omitted only for example); separately record fees, actual shipping and recognized revenue/COGS, not as gross cash received. Actual journal accounts/tax/recognition require CFO policy. A balanced entry and matched settlement must both be verified.
+
+## Courier quote selection
+
+A courier option belongs to the checkout request that produced it. When the request changes, hide the previous rate and withhold its ID from submission. For paid delivery, wait for a matching rate before enabling payment. A free-delivery quote must omit any previous courier ID. The server still validates eligibility, amount and expiry. See [checkout](../../apps/web/components/checkout/checkout-view.tsx) and the [delayed replacement regression](../../e2e/mock/checkout-location.spec.ts).

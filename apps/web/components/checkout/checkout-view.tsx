@@ -71,9 +71,8 @@ export function CheckoutView() {
   const [coveredCities,setCoveredCities]=useState<string[]>([]);
   // Courier delivery options arrive only when free city coverage does not
   // cover the destination; selection resets whenever the cart or address changes.
-  const [deliveryOptions,setDeliveryOptions]=useState<DeliveryOption[]|null>(null);
+  const [rates,setRates]=useState<{key:string;options:DeliveryOption[];note:string|null}|null>(null);
   const [selectedQuoteId,setSelectedQuoteId]=useState<string|null>(null);
-  const [deliveryNote,setDeliveryNote]=useState<string|null>(null);
   const [locating,setLocating]=useState(false);
   const [locationNote,setLocationNote]=useState<string|null>(null);
   const [mapPoint,setMapPoint]=useState<DeliveryMapPoint|null>(null);
@@ -289,19 +288,24 @@ export function CheckoutView() {
   // the async boundary (no synchronous setState inside the effect).
   const cartLinesJson=JSON.stringify(lines.map(({line})=>({productId:line.productId,sizeId:line.sizeId,quantity:line.quantity})));
   const ratesGate=formValid&&lines.length>0&&form.postalCode.trim()!==""&&quote!==null&&!quote.shippingAvailable&&quote.stockAvailable;
-  const ratesKey=`${ratesGate}|${cartLinesJson}|${form.phone.trim()}|${form.address.trim()}|${form.city.trim()}|${form.postalCode.trim()}`;
+  // Derive visibility during render. Effect cleanup alone leaves old options
+  // payable while the replacement carrier request is in flight.
+  const ratesKey=ratesGate?requestBody:null;
+  const currentRates=ratesKey!==null&&rates?.key===ratesKey?rates:null;
+  const deliveryOptions=currentRates?.options??null;
+  const deliveryNote=currentRates?.note??null;
   useEffect(()=>{
-    if(!ratesGate)return;
+    if(ratesKey===null)return;
     const abort=new AbortController();
     const timer=setTimeout(()=>{void fetch("/api/shipping/rates",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({lines:JSON.parse(cartLinesJson),delivery:{phone:form.phone.trim(),address:form.address.trim(),city:form.city.trim(),postalCode:form.postalCode.trim()}}),cache:"no-store",signal:abort.signal}).then(async response=>{
       const result=await response.json();if(abort.signal.aborted)return;
       const shipping=result?.ok?result.data?.shipping:null;
       if(shipping?.mode==="courier"&&Array.isArray(shipping.options)&&shipping.options.length>0){
-        setDeliveryOptions(shipping.options);setSelectedQuoteId(shipping.options[0].quoteId);setDeliveryNote(null);
-      }else{setDeliveryOptions([]);setSelectedQuoteId(null);setDeliveryNote(shipping?.reason==="missing_postal_code"?"Kode pos diperlukan untuk menghitung ongkir.":"Belum ada layanan kurir untuk alamat ini.");}
-    }).catch(()=>{if(!abort.signal.aborted){setDeliveryOptions([]);setSelectedQuoteId(null);setDeliveryNote("Opsi pengiriman belum dapat diperoleh.");}});},300);
+        setRates({key:ratesKey,options:shipping.options,note:null});setSelectedQuoteId(shipping.options[0].quoteId);
+      }else{setSelectedQuoteId(null);setRates({key:ratesKey,options:[],note:shipping?.reason==="missing_postal_code"?"Kode pos diperlukan untuk menghitung ongkir.":"Belum ada layanan kurir untuk alamat ini."});}
+    }).catch(()=>{if(!abort.signal.aborted){setSelectedQuoteId(null);setRates({key:ratesKey,options:[],note:"Opsi pengiriman belum dapat diperoleh."});}});},300);
     return()=>{abort.abort();clearTimeout(timer);};
-  },[ratesKey,ratesGate,cartLinesJson,form.phone,form.address,form.city,form.postalCode]);
+  },[ratesKey,cartLinesJson,form.phone,form.address,form.city,form.postalCode]);
 
   if (!hydrated) return <div className="checkout-page" aria-busy="true"><p className="cart-loading">Memuat checkout…</p></div>;
 
@@ -332,7 +336,7 @@ export function CheckoutView() {
         if(localStorage.getItem(CHECKOUT_ATTEMPT_STORAGE_KEY)){setPhase("unknown");return;}
         const attempt=await storedAttemptForRequest(localStorage,requestBody,crypto.randomUUID());attemptRef.current=attempt;
         submitted=true;
-        const response=await fetch("/api/checkout",{method:"POST",headers:{"content-type":"application/json","idempotency-key":attempt.key},body:JSON.stringify({...JSON.parse(requestBody),...(selectedQuoteId?{shippingQuoteId:selectedQuoteId}:{})}),cache:"no-store",signal:timeoutSignal(20000)});
+        const response=await fetch("/api/checkout",{method:"POST",headers:{"content-type":"application/json","idempotency-key":attempt.key},body:JSON.stringify({...JSON.parse(requestBody),...(selectedOption?{shippingQuoteId:selectedOption.quoteId}:{})}),cache:"no-store",signal:timeoutSignal(20000)});
         const payload=await response.json().catch(()=>null);const outcome=classifyCheckoutResponse(response.status,payload);
         if(outcome==="redirect"){
           if(typeof payload.data.checkoutToken==="string")localStorage.setItem(CHECKOUT_ATTEMPT_STORAGE_KEY,JSON.stringify({...attempt,checkoutToken:payload.data.checkoutToken}));
@@ -343,7 +347,7 @@ export function CheckoutView() {
         if(outcome==="preview"){localStorage.removeItem(CHECKOUT_ATTEMPT_STORAGE_KEY);setMode("preview");setPhase("form");return;}
         if(outcome==="quote_stale"){
           localStorage.removeItem(CHECKOUT_ATTEMPT_STORAGE_KEY);setPhase("form");
-          setSelectedQuoteId(null);setDeliveryOptions(null);
+          setSelectedQuoteId(null);setRates(null);
           setErrorMessage("Opsi pengiriman sudah berubah. Silakan pilih ulang layanan kurir lalu bayar lagi.");return;
         }
         if(outcome==="sold_out"||outcome==="invalid"){
