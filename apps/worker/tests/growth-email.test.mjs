@@ -71,3 +71,13 @@ test('event type list is disjoint from the operations outbox set', () => {
   const operationsTypes = ['ops.changed', 'ops.payment_reconcile_requested', 'inventory.count_applied', 'inventory.recall_hold'];
   assert.equal(GROWTH_EMAIL_EVENT_TYPES.filter((type) => operationsTypes.includes(type)).length, 0);
 });
+
+test('a repository lookup failure retries the event without sending', async () => {
+  const deps = makeDeps();
+  deps.growth.getB2bLeadById = async () => ({ ok: false, error: { code: 'UNAVAILABLE' } });
+  const result = await processGrowthEmail(deps.store, { growth: deps.growth, audit: deps.audit, email: deps.email, config: CONFIG });
+  assert.deepEqual(result, { completed: 0, failed: 2 });
+  assert.deepEqual(deps.failed, ['e1', 'e2']);
+  assert.deepEqual(deps.completed, []);
+  assert.deepEqual(deps.sent, []);
+});
