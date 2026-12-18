@@ -79,6 +79,8 @@ export function CheckoutView() {
   // Address search (Places autocomplete) is the GPS alternative for customers
   // who decline the location permission; it degrades honestly when the
   // location service is not activated server-side.
+  // Display the picked label without sending it back through autocomplete.
+  const [chosenLabel,setChosenLabel]=useState<string|null>(null);
   const [addressQuery,setAddressQuery]=useState("");
   const [suggestions,setSuggestions]=useState<{id:string;label:string}[]>([]);
   const [searchUnavailable,setSearchUnavailable]=useState(false);
@@ -177,7 +179,7 @@ export function CheckoutView() {
    *  the location permission. One Places session (UUID) spans
    *  autocomplete→details and is retired after a pick. */
   const chooseSuggestion=useCallback(async(suggestion:{id:string;label:string})=>{
-    setSuggestions([]);setAddressQuery(suggestion.label);
+    setSuggestions([]);setChosenLabel(suggestion.label);setAddressQuery("");
     try{
       const selection=await customerRequest<LocationPreview|null>("/api/locations/details","POST",{placeId:suggestion.id,sessionToken:placesSessionRef.current??crypto.randomUUID()});
       placesSessionRef.current=null;
@@ -418,9 +420,9 @@ export function CheckoutView() {
             {locationNote&&<p className="checkout-note" role="status">{locationNote}</p>}
             {!searchUnavailable
               ? <div className="address-search">
-                  <input value={addressQuery} onChange={(event)=>setAddressQuery(event.target.value)} placeholder="Cari alamat (mis. Jl. Raya Cibinong)…" aria-label="Cari alamat pengiriman" autoComplete="off" onKeyDown={(event)=>{
+                  <input value={chosenLabel??addressQuery} onChange={(event)=>{setChosenLabel(null);setSuggestions([]);setAddressQuery(event.target.value);}} placeholder="Cari alamat (mis. Jl. Raya Cibinong)…" aria-label="Cari alamat pengiriman" autoComplete="off" onKeyDown={(event)=>{
                     if(event.key==="Enter"){event.preventDefault();if(suggestions[0])void chooseSuggestion(suggestions[0]);}
-                    else if(event.key==="Escape"){setSuggestions([]);setAddressQuery("");}
+                    else if(event.key==="Escape"){setSuggestions([]);setChosenLabel(null);setAddressQuery("");}
                   }} />
                   {suggestions.length>0&&<ul className="address-suggestions" role="listbox" aria-label="Saran alamat">
                     {suggestions.map(suggestion=><li key={suggestion.id} role="option" aria-selected={false}><button type="button" onClick={()=>void chooseSuggestion(suggestion)}>{suggestion.label}</button></li>)}
