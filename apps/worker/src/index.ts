@@ -138,6 +138,7 @@ async function start() {
   });
   await boss.schedule("operations.outbox", "* * * * *", {});
   await boss.send("operations.outbox", {});
+<<<<<<< HEAD
   // WA-04: project growth.b2b_lead_created into the CRM exactly once.
   await boss.createQueue("growth.crm");
   await boss.work("growth.crm", { batchSize: 1 }, async () => {
@@ -152,6 +153,7 @@ async function start() {
   });
   await boss.schedule("outbound.whatsapp", "* * * * *", {});
   await boss.send("outbound.whatsapp", {});
+=======
   // ADR-016: B2B enquiry email drain. Created only when the SMTP config is
   // enabled, so the feature stays fully inert until the owner activates it.
   if (b2bEmailConfig) {
@@ -166,6 +168,7 @@ async function start() {
     await boss.schedule("growth.email", "* * * * *", {});
     await boss.send("growth.email", {});
   }
+>>>>>>> origin/main
   // ADR-014 shipping execution: dispatch leases + provider notifications.
   // The dispatch handler self-gates on SHIPPING_EXECUTION_MODE (disabled and
   // shadow never book; pilot stays inside explicit operator bounds).
