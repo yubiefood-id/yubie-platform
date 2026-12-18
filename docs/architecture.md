@@ -1,16 +1,10 @@
-# Architecture
+# Superseded project documentation
 
-The canonical architecture is [ARCHITECTURE.md](./ARCHITECTURE.md).
+This former planning entry point has been replaced by the canonical [Yubie Operations OS documentation](../docs/operations-os/README.md).
 
-Yubie is **marketplace-first for D2C transactions** and **WhatsApp-first for B2C/B2B conversation**.
+- [Current replacement](../docs/operations-os/04-architecture.md)
+- [Current-state audit](../docs/operations-os/02-current-state.md)
+- [Documentation governance and legacy map](../docs/operations-os/12-documentation-governance.md)
+- [Original historical document at the PR #118 baseline](https://github.com/yubiefood-id/yubie-platform/blob/99968476649b81fc0d33624d3cd7e5c6eb70b011/docs/architecture.md)
 
-~~~
-Yubie Web
-  ├─> Shopee
-  ├─> Tokopedia & Shop
-  └─> WhatsApp -> Chatwoot -> Yubie Bot/Human -> CRM for qualified B2B
-~~~
-
-The local cart/checkout is prototype/reference, not a current launch dependency.
-
-See [ADR-004](./production/ADR-004_MARKETPLACE_WHATSAPP_FIRST.md) and development documents 19–24.
+The December 2026 direction replaces conflicting strategic plans, not accepted safety requirements, verified implementation evidence, provider contracts or approval/release gates. Historical technical details must be reconciled with exact current source and receipts. Do not execute previous plans as new missions.

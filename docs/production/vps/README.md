@@ -1,3 +1,5 @@
+> **December 2026 documentation baseline:** start at the [Yubie Operations OS portal](../../../docs/operations-os/README.md). The following legacy technical reference is retained for its procedures and evidence. Prior strategic priorities are superseded; provider activation, verification, runtime procedures and safety gates remain applicable only when verified and authorized. Review current [release handbook](../../../docs/operations-os/10-engineering-release.md) before execution. [Original version](https://github.com/yubiefood-id/yubie-platform/blob/99968476649b81fc0d33624d3cd7e5c6eb70b011/docs/production/vps/README.md).
+
 # Yubie Production VPS Handbook
 
 This handbook defines the production-grade VPS baseline for Yubie's **marketplace-first + WhatsApp-first** platform.
