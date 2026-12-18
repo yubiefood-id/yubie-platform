@@ -314,6 +314,7 @@ async function routeRequest(request: Request, requestId: string): Promise<Respon
       return json({ok:true,data:{policies}},{headers:{"cache-control":"no-store"}});
     }catch{return json({ok:false,code:"SHIPPING_UNAVAILABLE"},{status:503,headers:{"cache-control":"no-store"}});}
   }
+<<<<<<< HEAD
   if (request.method === "POST" && url.pathname === "/v1/shipping/rates") {
     // ADR-014 step 3: server-only courier rate quoting. Disabled mode answers
     // inert "unavailable" so the storefront never offers dynamic shipping
@@ -340,6 +341,8 @@ async function routeRequest(request: Request, requestId: string): Promise<Respon
     if(!result.ok){const mapping=checkoutError(result.error.code);return json({ok:false,code:mapping.code},{status:mapping.status,headers:{"cache-control":"no-store"}});}
     return json({ok:true,data:{shipping:result.value}},{headers:{"cache-control":"no-store"}});
   }
+=======
+>>>>>>> 0990334 (feat(checkout): structured location preview and public shipping coverage)
   if (request.method === "POST" && url.pathname === "/v1/checkouts/quote") {
     const body=await readJsonBody(request,MAX_JSON_BYTES);if(!body.ok)return tooLarge();
     const parsed=checkoutRequestSchema.pick({lines:true,promoCode:true,delivery:true}).safeParse(body.value);

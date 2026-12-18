@@ -419,9 +419,12 @@ export interface EmailSender {
 /** Repositories sharing one transaction, handed to TransactionManager work. */
 export interface TransactionalRepositories {
   shipping?: { authorize(city: string, now: string): Promise<{policy:"free_promotional";amount:number;reason:string}|null>; listCoverage?(now: string): Promise<{policy:"free_promotional";amount:number;cities:string[]}[]> };
+<<<<<<< HEAD
   shippingQuotes?: ShippingQuoteStore;
   /** Idempotent courier-shipment creation on authoritative payment success. */
   shipments?: { ensureForPaidOrder(input: { orderId: string; checkoutRef: string; shipping: import("@yubie/domain").OrderShipping | null; currency: string }, now: string): Promise<"created" | "existing" | "skipped"> };
+=======
+>>>>>>> 0990334 (feat(checkout): structured location preview and public shipping coverage)
   customerIdentity?: import("./ports/customer-identity.js").CustomerIdentityRepository;
   customerAddresses?: import("./ports/customer-address.js").CustomerAddressRepository;
   promotions?: import("./ports/promotions.js").PromotionRepository;
