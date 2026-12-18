@@ -1,3 +1,9 @@
+# Current engineering baseline and binding controls
+
+Read the [Yubie Operations OS portal](docs/operations-os/README.md), [canonical backlog](docs/operations-os/09-roadmap-acceptance.md) and [engineering/release handbook](docs/operations-os/10-engineering-release.md) first. The December 2026 business baseline replaces older strategic milestone order, marketplace-first assumptions and the target daily admin interface. The existing product-truth, security, identity, provider, approval, release, deterministic assistant and human-handoff controls below remain binding. Do not interpret a target, source test or historical deployment receipt as live activation; recover existing missions and permissions before launching work. The four source-offered families are not the complete intended product portfolio; Fit and Active require verified product publication. Zammad remains designated support authority until approved verified replacement. No change of provider or admission is authorized here.
+
+---
+
 # Engineering Operating Guide
 
 This file is binding guidance for coding agents and human contributors.

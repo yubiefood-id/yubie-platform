@@ -1,23 +1,10 @@
-# Launch Readiness — Marketplace/WhatsApp Model
+# Superseded project documentation
 
-## Ready when
+This former planning entry point has been replaced by the canonical [Yubie Operations OS documentation](../docs/operations-os/README.md).
 
-- product pages use approved facts;
-- sellable products have verified marketplace listing mappings;
-- marketplace links have health/ownership checks;
-- official WhatsApp Cloud API path is connected to Chatwoot;
-- team inbox and human handoff are tested;
-- bot answers only from approved knowledge/tools;
-- complaints, safety, uncertainty and human requests exit automation;
-- B2B qualification is durable and assigned;
-- attribution avoids unnecessary PII;
-- webhook/provider failure and reconciliation tests pass.
+- [Current replacement](../docs/operations-os/09-roadmap-acceptance.md)
+- [Current-state audit](../docs/operations-os/02-current-state.md)
+- [Documentation governance and legacy map](../docs/operations-os/12-documentation-governance.md)
+- [Original historical document at the PR #118 baseline](https://github.com/yubiefood-id/yubie-platform/blob/99968476649b81fc0d33624d3cd7e5c6eb70b011/docs/launch-readiness.md)
 
-## Not required
-
-- direct payment on yubiefood.com;
-- first-party order/reservation;
-- Medusa/Hyperswitch;
-- custom courier orchestration.
-
-Do not hard-code marketplace promotional price/stock unless a synchronized source and freshness policy exist.
+The December 2026 direction replaces conflicting strategic plans, not accepted safety requirements, verified implementation evidence, provider contracts or approval/release gates. Historical technical details must be reconciled with exact current source and receipts. Do not execute previous plans as new missions.
