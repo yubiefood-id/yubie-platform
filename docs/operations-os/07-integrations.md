@@ -29,6 +29,8 @@ All providers are routed through adapters and Core. Environment credentials and 
 
 ## Biteship fulfillment
 
+The [rate adapter](../../packages/integrations/src/biteship/biteship-shipping-provider.ts) treats trimmed, case-insensitive `same_day` and `instant` types as the internal `now` class even for opaque codes. [Quote policy](../../packages/application/src/use-cases/shipping-quote.ts) excludes this class from scheduled options. A rate class never authorizes dispatch. Run the [rate fixtures](../../packages/integrations/tests/biteship.test.mjs) after building.
+
 1. Confirm exact sandbox configuration, approved pickup origin, SKU/package weights/dimensions, handling/transit rules, coverage and Finance cost policy; review [onboarding manual](../shipping/BITESHIP_ONBOARDING_MANUAL.md).
 2. Genuine lifecycle A: rates → eligible booking → provider-confirmed pickup/transit/delivery → verified tracking/inbox reconciliation and local records. Provider-supported simulation actions count only with real sandbox evidence.
 3. Genuine lifecycle B: rates → booking → cancellation and confirmed state; exercise timeout/unknown, signed webhook duplicate/out-of-order, retry/crash and no second booking via controlled fault tests. Historical cancellation evidence does not establish both current acceptance lifecycles.
