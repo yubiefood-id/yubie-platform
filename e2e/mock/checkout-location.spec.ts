@@ -93,9 +93,18 @@ test("a changed address cannot use a prior rate while replacement rates are pend
     subtotalAmount: 9000, discountAmount: 0, shippingAmount: null, totalAmount: null,
     currency: "IDR", stockAvailable: true, shippingAvailable: false,
   } } }));
+  let initial = true;
   await page.route("**/api/shipping/rates", async route => {
-    const changed = route.request().postDataJSON().delivery.address === "Jl. Tujuan Baru No. 10";
-    if (changed) await pending;
+    const changed = !initial;
+    initial = false;
+    if (changed) {
+      await pending;
+      if (route.request().postDataJSON().delivery.address === "Jl. Tujuan Baru No. 10") {
+        // The B request was cancelled when the customer returned to A.
+        await route.abort().catch(() => {});
+        return;
+      }
+    }
     const options = [{ quoteId: changed ? "second" : "first", courierCompany: "JNE",
       courierServiceCode: "REG", courierServiceName: changed ? "Pengganti" : "Reguler", totalShippingIdr: 12000 }];
     await route.fulfill({ json: { ok: true, data: { shipping: { mode: "courier", options } } } });
@@ -115,6 +124,12 @@ test("a changed address cannot use a prior rate while replacement rates are pend
   try {
     await page.getByLabel("Alamat lengkap").fill("Jl. Tujuan Baru No. 10");
     await requested;
+    await expect(oldRate).toHaveCount(0);
+    await expect(pay).toBeDisabled();
+    const returned = page.waitForRequest(request => request.url().endsWith("/api/shipping/rates")
+      && request.method() === "POST" && request.postDataJSON().delivery.address === REVERSE_BODY.data.label);
+    await page.getByLabel("Alamat lengkap").fill(REVERSE_BODY.data.label);
+    await returned;
     await expect(oldRate).toHaveCount(0);
     await expect(pay).toBeDisabled();
   } finally {

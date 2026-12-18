@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import {useRouter} from "next/navigation";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PurchaseOptions } from "@/components/commerce/purchase-options";
 import { DeliveryMap } from "@/components/delivery/delivery-map";
 import { useCart, useCartDisplayLines } from "@/features/cart/cart-context";
@@ -65,13 +65,13 @@ export function CheckoutView() {
   // first response cannot leave the retry under a different guest identity.
   const sessionReadyRef = useRef<Promise<CheckoutSessionReadiness> | null>(null);
   const [admission,setAdmission]=useState<"loading"|"enabled"|"disabled"|"unavailable">("loading");
-  const [quotation,setQuotation]=useState<{body:string;value:Quote|null;error:string|null}|null>(null);
+  const [quotation,setQuotation]=useState<{request:{body:string};value:Quote|null;error:string|null}|null>(null);
   // Free-shipping quick picks come from the server's active coverage; the
   // checkout quote stays the only authority on whether a city actually ships.
   const [coveredCities,setCoveredCities]=useState<string[]>([]);
   // Courier delivery options arrive only when free city coverage does not
   // cover the destination; selection resets whenever the cart or address changes.
-  const [rates,setRates]=useState<{key:string;options:DeliveryOption[];note:string|null}|null>(null);
+  const [rates,setRates]=useState<{key:{body:string};options:DeliveryOption[];note:string|null}|null>(null);
   const [selectedQuoteId,setSelectedQuoteId]=useState<string|null>(null);
   const [locating,setLocating]=useState(false);
   const [locationNote,setLocationNote]=useState<string|null>(null);
@@ -88,8 +88,11 @@ export function CheckoutView() {
   const [selectedAddressId,setSelectedAddressId]=useState<string|null>(null);
   const requestBody=JSON.stringify({lines:lines.map(({line})=>({productId:line.productId,sizeId:line.sizeId,quantity:line.quantity})),customerEmail:form.email.trim(),...(form.name.trim()?{customerName:form.name.trim()}:{}),delivery:{...(form.name.trim()?{name:form.name.trim()}:{}),phone:form.phone.trim(),address:form.address.trim(),city:form.city.trim(),...(form.postalCode.trim()?{postalCode:form.postalCode.trim()}:{})},...(promoCode?{promoCode}:{})});
   const formValid = form.email.includes("@") && form.phone.trim().length >= 8 && form.address.trim().length >= 8 && form.city.trim().length >= 2;
-  const quote=quotation?.body===requestBody?quotation.value:null;
-  const quoteError=quotation?.body===requestBody?quotation.error:null;
+  // A → B → A must wait for a new quote even when the bytes equal the first A.
+  // Losing the memo only invalidates a quote and triggers a fresh request.
+  const quoteRequest=useMemo(()=>({body:requestBody}),[requestBody]);
+  const quote=quotation?.request===quoteRequest?quotation.value:null;
+  const quoteError=quotation?.request===quoteRequest?quotation.error:null;
   const recover=useCallback(async()=>{
     let attemptKey:string|null=null;
     try{const held=JSON.parse(localStorage.getItem(CHECKOUT_ATTEMPT_STORAGE_KEY)??"null");if(typeof held?.key==="string")attemptKey=held.key;}catch{/* Server-owned current attempt is still recoverable. */}
@@ -276,12 +279,12 @@ export function CheckoutView() {
   useEffect(()=>{
     if(!formValid||!lines.length)return;
     const abort=new AbortController();
-    const timer=setTimeout(()=>{void fetch("/api/checkout/quote",{method:"POST",headers:{"content-type":"application/json"},body:requestBody,cache:"no-store",signal:abort.signal}).then(async response=>{
+    const timer=setTimeout(()=>{void fetch("/api/checkout/quote",{method:"POST",headers:{"content-type":"application/json"},body:quoteRequest.body,cache:"no-store",signal:abort.signal}).then(async response=>{
       const result=await response.json();if(abort.signal.aborted)return;
-      setQuotation({body:requestBody,value:response.ok&&result.ok?result.data:null,error:response.ok&&result.ok?null:"Harga, promo, atau pengiriman belum dapat diverifikasi."});
-    }).catch(()=>{if(!abort.signal.aborted)setQuotation({body:requestBody,value:null,error:"Ringkasan checkout belum dapat diperoleh."});});},250);
+      setQuotation({request:quoteRequest,value:response.ok&&result.ok?result.data:null,error:response.ok&&result.ok?null:"Harga, promo, atau pengiriman belum dapat diverifikasi."});
+    }).catch(()=>{if(!abort.signal.aborted)setQuotation({request:quoteRequest,value:null,error:"Ringkasan checkout belum dapat diperoleh."});});},250);
     return()=>{abort.abort();clearTimeout(timer);};
-  },[requestBody,formValid,lines.length]);
+  },[quoteRequest,formValid,lines.length]);
   // Fetch server courier rates only when the quote says the destination is not
   // free-covered: a paid provider call must never run per keystroke, and the
   // server reuses stored quotes while they stay valid. All state resets ride
@@ -290,7 +293,7 @@ export function CheckoutView() {
   const ratesGate=formValid&&lines.length>0&&form.postalCode.trim()!==""&&quote!==null&&!quote.shippingAvailable&&quote.stockAvailable;
   // Derive visibility during render. Effect cleanup alone leaves old options
   // payable while the replacement carrier request is in flight.
-  const ratesKey=ratesGate?requestBody:null;
+  const ratesKey=ratesGate?quoteRequest:null;
   const currentRates=ratesKey!==null&&rates?.key===ratesKey?rates:null;
   const deliveryOptions=currentRates?.options??null;
   const deliveryNote=currentRates?.note??null;
