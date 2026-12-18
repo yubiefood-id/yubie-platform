@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import {useRouter} from "next/navigation";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PurchaseOptions } from "@/components/commerce/purchase-options";
 import { DeliveryMap } from "@/components/delivery/delivery-map";
 import { useCart, useCartDisplayLines } from "@/features/cart/cart-context";
@@ -65,21 +65,22 @@ export function CheckoutView() {
   // first response cannot leave the retry under a different guest identity.
   const sessionReadyRef = useRef<Promise<CheckoutSessionReadiness> | null>(null);
   const [admission,setAdmission]=useState<"loading"|"enabled"|"disabled"|"unavailable">("loading");
-  const [quotation,setQuotation]=useState<{body:string;value:Quote|null;error:string|null}|null>(null);
+  const [quotation,setQuotation]=useState<{request:{body:string};value:Quote|null;error:string|null}|null>(null);
   // Free-shipping quick picks come from the server's active coverage; the
   // checkout quote stays the only authority on whether a city actually ships.
   const [coveredCities,setCoveredCities]=useState<string[]>([]);
   // Courier delivery options arrive only when free city coverage does not
   // cover the destination; selection resets whenever the cart or address changes.
-  const [deliveryOptions,setDeliveryOptions]=useState<DeliveryOption[]|null>(null);
+  const [rates,setRates]=useState<{key:{body:string};options:DeliveryOption[];note:string|null}|null>(null);
   const [selectedQuoteId,setSelectedQuoteId]=useState<string|null>(null);
-  const [deliveryNote,setDeliveryNote]=useState<string|null>(null);
   const [locating,setLocating]=useState(false);
   const [locationNote,setLocationNote]=useState<string|null>(null);
   const [mapPoint,setMapPoint]=useState<DeliveryMapPoint|null>(null);
   // Address search (Places autocomplete) is the GPS alternative for customers
   // who decline the location permission; it degrades honestly when the
   // location service is not activated server-side.
+  // Display the picked label without sending it back through autocomplete.
+  const [chosenLabel,setChosenLabel]=useState<string|null>(null);
   const [addressQuery,setAddressQuery]=useState("");
   const [suggestions,setSuggestions]=useState<{id:string;label:string}[]>([]);
   const [searchUnavailable,setSearchUnavailable]=useState(false);
@@ -89,8 +90,11 @@ export function CheckoutView() {
   const [selectedAddressId,setSelectedAddressId]=useState<string|null>(null);
   const requestBody=JSON.stringify({lines:lines.map(({line})=>({productId:line.productId,sizeId:line.sizeId,quantity:line.quantity})),customerEmail:form.email.trim(),...(form.name.trim()?{customerName:form.name.trim()}:{}),delivery:{...(form.name.trim()?{name:form.name.trim()}:{}),phone:form.phone.trim(),address:form.address.trim(),city:form.city.trim(),...(form.postalCode.trim()?{postalCode:form.postalCode.trim()}:{})},...(promoCode?{promoCode}:{})});
   const formValid = form.email.includes("@") && form.phone.trim().length >= 8 && form.address.trim().length >= 8 && form.city.trim().length >= 2;
-  const quote=quotation?.body===requestBody?quotation.value:null;
-  const quoteError=quotation?.body===requestBody?quotation.error:null;
+  // A → B → A must wait for a new quote even when the bytes equal the first A.
+  // Losing the memo only invalidates a quote and triggers a fresh request.
+  const quoteRequest=useMemo(()=>({body:requestBody}),[requestBody]);
+  const quote=quotation?.request===quoteRequest?quotation.value:null;
+  const quoteError=quotation?.request===quoteRequest?quotation.error:null;
   const recover=useCallback(async()=>{
     let attemptKey:string|null=null;
     try{const held=JSON.parse(localStorage.getItem(CHECKOUT_ATTEMPT_STORAGE_KEY)??"null");if(typeof held?.key==="string")attemptKey=held.key;}catch{/* Server-owned current attempt is still recoverable. */}
@@ -175,7 +179,7 @@ export function CheckoutView() {
    *  the location permission. One Places session (UUID) spans
    *  autocomplete→details and is retired after a pick. */
   const chooseSuggestion=useCallback(async(suggestion:{id:string;label:string})=>{
-    setSuggestions([]);setAddressQuery(suggestion.label);
+    setSuggestions([]);setChosenLabel(suggestion.label);setAddressQuery("");
     try{
       const selection=await customerRequest<LocationPreview|null>("/api/locations/details","POST",{placeId:suggestion.id,sessionToken:placesSessionRef.current??crypto.randomUUID()});
       placesSessionRef.current=null;
@@ -277,31 +281,36 @@ export function CheckoutView() {
   useEffect(()=>{
     if(!formValid||!lines.length)return;
     const abort=new AbortController();
-    const timer=setTimeout(()=>{void fetch("/api/checkout/quote",{method:"POST",headers:{"content-type":"application/json"},body:requestBody,cache:"no-store",signal:abort.signal}).then(async response=>{
+    const timer=setTimeout(()=>{void fetch("/api/checkout/quote",{method:"POST",headers:{"content-type":"application/json"},body:quoteRequest.body,cache:"no-store",signal:abort.signal}).then(async response=>{
       const result=await response.json();if(abort.signal.aborted)return;
-      setQuotation({body:requestBody,value:response.ok&&result.ok?result.data:null,error:response.ok&&result.ok?null:"Harga, promo, atau pengiriman belum dapat diverifikasi."});
-    }).catch(()=>{if(!abort.signal.aborted)setQuotation({body:requestBody,value:null,error:"Ringkasan checkout belum dapat diperoleh."});});},250);
+      setQuotation({request:quoteRequest,value:response.ok&&result.ok?result.data:null,error:response.ok&&result.ok?null:"Harga, promo, atau pengiriman belum dapat diverifikasi."});
+    }).catch(()=>{if(!abort.signal.aborted)setQuotation({request:quoteRequest,value:null,error:"Ringkasan checkout belum dapat diperoleh."});});},250);
     return()=>{abort.abort();clearTimeout(timer);};
-  },[requestBody,formValid,lines.length]);
+  },[quoteRequest,formValid,lines.length]);
   // Fetch server courier rates only when the quote says the destination is not
   // free-covered: a paid provider call must never run per keystroke, and the
   // server reuses stored quotes while they stay valid. All state resets ride
   // the async boundary (no synchronous setState inside the effect).
   const cartLinesJson=JSON.stringify(lines.map(({line})=>({productId:line.productId,sizeId:line.sizeId,quantity:line.quantity})));
   const ratesGate=formValid&&lines.length>0&&form.postalCode.trim()!==""&&quote!==null&&!quote.shippingAvailable&&quote.stockAvailable;
-  const ratesKey=`${ratesGate}|${cartLinesJson}|${form.phone.trim()}|${form.address.trim()}|${form.city.trim()}|${form.postalCode.trim()}`;
+  // Derive visibility during render. Effect cleanup alone leaves old options
+  // payable while the replacement carrier request is in flight.
+  const ratesKey=ratesGate?quoteRequest:null;
+  const currentRates=ratesKey!==null&&rates?.key===ratesKey?rates:null;
+  const deliveryOptions=currentRates?.options??null;
+  const deliveryNote=currentRates?.note??null;
   useEffect(()=>{
-    if(!ratesGate)return;
+    if(ratesKey===null)return;
     const abort=new AbortController();
     const timer=setTimeout(()=>{void fetch("/api/shipping/rates",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({lines:JSON.parse(cartLinesJson),delivery:{phone:form.phone.trim(),address:form.address.trim(),city:form.city.trim(),postalCode:form.postalCode.trim()}}),cache:"no-store",signal:abort.signal}).then(async response=>{
       const result=await response.json();if(abort.signal.aborted)return;
       const shipping=result?.ok?result.data?.shipping:null;
       if(shipping?.mode==="courier"&&Array.isArray(shipping.options)&&shipping.options.length>0){
-        setDeliveryOptions(shipping.options);setSelectedQuoteId(shipping.options[0].quoteId);setDeliveryNote(null);
-      }else{setDeliveryOptions([]);setSelectedQuoteId(null);setDeliveryNote(shipping?.reason==="missing_postal_code"?"Kode pos diperlukan untuk menghitung ongkir.":"Belum ada layanan kurir untuk alamat ini.");}
-    }).catch(()=>{if(!abort.signal.aborted){setDeliveryOptions([]);setSelectedQuoteId(null);setDeliveryNote("Opsi pengiriman belum dapat diperoleh.");}});},300);
+        setRates({key:ratesKey,options:shipping.options,note:null});setSelectedQuoteId(shipping.options[0].quoteId);
+      }else{setSelectedQuoteId(null);setRates({key:ratesKey,options:[],note:shipping?.reason==="missing_postal_code"?"Kode pos diperlukan untuk menghitung ongkir.":"Belum ada layanan kurir untuk alamat ini."});}
+    }).catch(()=>{if(!abort.signal.aborted){setSelectedQuoteId(null);setRates({key:ratesKey,options:[],note:"Opsi pengiriman belum dapat diperoleh."});}});},300);
     return()=>{abort.abort();clearTimeout(timer);};
-  },[ratesKey,ratesGate,cartLinesJson,form.phone,form.address,form.city,form.postalCode]);
+  },[ratesKey,cartLinesJson,form.phone,form.address,form.city,form.postalCode]);
 
   if (!hydrated) return <div className="checkout-page" aria-busy="true"><p className="cart-loading">Memuat checkout…</p></div>;
 
@@ -332,7 +341,7 @@ export function CheckoutView() {
         if(localStorage.getItem(CHECKOUT_ATTEMPT_STORAGE_KEY)){setPhase("unknown");return;}
         const attempt=await storedAttemptForRequest(localStorage,requestBody,crypto.randomUUID());attemptRef.current=attempt;
         submitted=true;
-        const response=await fetch("/api/checkout",{method:"POST",headers:{"content-type":"application/json","idempotency-key":attempt.key},body:JSON.stringify({...JSON.parse(requestBody),...(selectedQuoteId?{shippingQuoteId:selectedQuoteId}:{})}),cache:"no-store",signal:timeoutSignal(20000)});
+        const response=await fetch("/api/checkout",{method:"POST",headers:{"content-type":"application/json","idempotency-key":attempt.key},body:JSON.stringify({...JSON.parse(requestBody),...(selectedOption?{shippingQuoteId:selectedOption.quoteId}:{})}),cache:"no-store",signal:timeoutSignal(20000)});
         const payload=await response.json().catch(()=>null);const outcome=classifyCheckoutResponse(response.status,payload);
         if(outcome==="redirect"){
           if(typeof payload.data.checkoutToken==="string")localStorage.setItem(CHECKOUT_ATTEMPT_STORAGE_KEY,JSON.stringify({...attempt,checkoutToken:payload.data.checkoutToken}));
@@ -343,7 +352,7 @@ export function CheckoutView() {
         if(outcome==="preview"){localStorage.removeItem(CHECKOUT_ATTEMPT_STORAGE_KEY);setMode("preview");setPhase("form");return;}
         if(outcome==="quote_stale"){
           localStorage.removeItem(CHECKOUT_ATTEMPT_STORAGE_KEY);setPhase("form");
-          setSelectedQuoteId(null);setDeliveryOptions(null);
+          setSelectedQuoteId(null);setRates(null);
           setErrorMessage("Opsi pengiriman sudah berubah. Silakan pilih ulang layanan kurir lalu bayar lagi.");return;
         }
         if(outcome==="sold_out"||outcome==="invalid"){
@@ -411,9 +420,9 @@ export function CheckoutView() {
             {locationNote&&<p className="checkout-note" role="status">{locationNote}</p>}
             {!searchUnavailable
               ? <div className="address-search">
-                  <input value={addressQuery} onChange={(event)=>setAddressQuery(event.target.value)} placeholder="Cari alamat (mis. Jl. Raya Cibinong)…" aria-label="Cari alamat pengiriman" autoComplete="off" onKeyDown={(event)=>{
+                  <input value={chosenLabel??addressQuery} onChange={(event)=>{setChosenLabel(null);setSuggestions([]);setAddressQuery(event.target.value);}} placeholder="Cari alamat (mis. Jl. Raya Cibinong)…" aria-label="Cari alamat pengiriman" autoComplete="off" onKeyDown={(event)=>{
                     if(event.key==="Enter"){event.preventDefault();if(suggestions[0])void chooseSuggestion(suggestions[0]);}
-                    else if(event.key==="Escape"){setSuggestions([]);setAddressQuery("");}
+                    else if(event.key==="Escape"){setSuggestions([]);setChosenLabel(null);setAddressQuery("");}
                   }} />
                   {suggestions.length>0&&<ul className="address-suggestions" role="listbox" aria-label="Saran alamat">
                     {suggestions.map(suggestion=><li key={suggestion.id} role="option" aria-selected={false}><button type="button" onClick={()=>void chooseSuggestion(suggestion)}>{suggestion.label}</button></li>)}
