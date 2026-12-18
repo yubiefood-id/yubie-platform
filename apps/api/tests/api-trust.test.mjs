@@ -258,6 +258,64 @@ test("checkout rejects a pin proved for a different city before calling the prov
   });
 });
 
+test("checkout recovers an expired exact replay but refuses expired proof for new work", async () => {
+  await withEnv({ YUBIE_ENV: "development" }, async () => {
+    const context = buildContext();
+    let now = Date.parse(context.clock.now());
+    context.clock = { now: () => new Date(now).toISOString() };
+    setAppContext(context);
+    stubProvider.created = 0;
+    stubProvider.mode = "ok";
+    const browser = "a".repeat(43);
+    const point = { latitude: -6.81, longitude: 107.61 };
+    const validationToken = issueCustomerPinToken({ ...point, address: { city: "Kota Bandung" } }, browser, context);
+    const body = { ...checkoutBody, delivery: {
+      phone: "+6281234567890", address: "Jl. Fixture No. 1", city: "Kota Bandung",
+      pin: { ...point, source: "map", confirmed: true, validationToken },
+    } };
+    const headers = { cookie: "yubie_browser=" + browser + "; yubie_checkout=" + "b".repeat(43), "idempotency-key": "pin-replay" };
+    const first = await post("/v1/checkouts", body, headers);
+    assert.equal(first.status, 201);
+    now += 300_000;
+    const replay = await post("/v1/checkouts", body, headers);
+    assert.equal(replay.status, 201);
+    assert.deepEqual((await replay.json()).data, (await first.json()).data);
+    const expired = await post("/v1/checkouts", body, { ...headers, cookie: "yubie_browser=" + browser + "; yubie_checkout=" + "c".repeat(43) });
+    assert.equal(expired.status, 400);
+    assert.equal((await expired.json()).code, "DELIVERY_PIN_INVALID");
+    assert.equal(stubProvider.created, 1);
+  });
+});
+
+test("renewed proof for the same pin replays while a moved pin cannot reuse the attempt", async () => {
+  await withEnv({ YUBIE_ENV: "development" }, async () => {
+    const context = buildContext();
+    let now = Date.parse(context.clock.now());
+    context.clock = { now: () => new Date(now).toISOString() };
+    setAppContext(context);
+    stubProvider.created = 0;
+    stubProvider.mode = "ok";
+    const browser = "a".repeat(43);
+    const body = latitude => ({ ...checkoutBody, delivery: {
+      phone: "+6281234567890", address: "Jl. Fixture No. 1", city: "Kota Bandung",
+      pin: { latitude, longitude: 107.61, source: "map", confirmed: true, validationToken: issueCustomerPinToken({ latitude, longitude: 107.61, address: { city: "Kota Bandung" } }, browser, context) },
+    } });
+    const headers = { cookie: "yubie_browser=" + browser + "; yubie_checkout=" + "b".repeat(43), "idempotency-key": "pin-fixed" };
+    const first = await post("/v1/checkouts", body(-6.81), headers);
+    assert.equal(first.status, 201);
+    now += 1_000;
+    const renewed = await post("/v1/checkouts", body(-6.81), headers);
+    assert.equal(renewed.status, 201);
+    assert.deepEqual((await renewed.json()).data, (await first.json()).data);
+    const changed = await post("/v1/checkouts", body(-6.82), headers);
+    assert.equal(changed.status, 409);
+    const unresolved = await post("/v1/checkouts", body(-6.82), { ...headers, "idempotency-key": "pin-moved" });
+    assert.equal(unresolved.status, 503);
+    assert.equal((await unresolved.json()).code, "PENDING_RECONCILIATION");
+    assert.equal(stubProvider.created, 1);
+  });
+});
+
 test("out-of-order terminal webhook acknowledged as stale, state unchanged", async () => {
   await withEnv({ YUBIE_ENV: "development" }, async () => {
     const context = buildContext();
