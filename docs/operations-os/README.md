@@ -24,8 +24,11 @@ Expected benefits: fewer manual copies, clearer responsibility, lower duplicate 
 | [10 — Engineering and release](10-engineering-release.md) | Setup, verification, T3 and controlled release |
 | [11 — Support and reference](11-support-reference.md) | Issues, glossary, FAQ, resources |
 | [12 — Documentation governance](12-documentation-governance.md) | Precedence, maintenance and legacy reference |
+| [13 — Recovery baseline](13-recovery-baseline.md) | Pinned state, conflicting branches and evidence limits |
+| [14 — Provider contracts](14-provider-contracts.md) | Official sources, account gaps and adapter discrepancies |
+| [15 — Execution and acceptance](15-execution-and-acceptance.md) | Repeatable tests, operator decisions and receipts |
 
-Beginners: chapters 01, 03, 11. Intermediate operators: 03, 05, 07. Engineers: 02, 04–10, 12.
+Beginners: chapters 01, 03, 11. Intermediate operators: 03, 05, 07. Engineers: 02, 04–10, 12–15.
 
 ## Evidence vocabulary
 

@@ -1,5 +1,7 @@
 # Yubie Operations OS
 
+For release decisions, consult the [recovery ledger](docs/operations-os/13-recovery-baseline.md), [provider contracts](docs/operations-os/14-provider-contracts.md) and [acceptance procedures](docs/operations-os/15-execution-and-acceptance.md).
+
 Yubie is an Indonesian food company. Yubie Operations OS (YOS) connects commerce and daily operations to reduce manual work, improve transaction integrity, and support growth without building a heavyweight ERP.
 
 **Business baseline:** December 2026. **Delivery objective:** January 2027, conditional on acceptance and provider authorization. This documentation is not a declaration of live readiness.
