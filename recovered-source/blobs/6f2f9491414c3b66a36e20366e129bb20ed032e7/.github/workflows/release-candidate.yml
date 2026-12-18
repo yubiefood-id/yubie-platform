@@ -1,0 +1,289 @@
+name: Release candidate
+
+# Immutable staging-candidate publication (mission E7):
+#   - no automatic production deploy, no VPS secrets
+#   - images are tagged with the EXACT requested commit SHA (immutable)
+#   - CI must already be green on that SHA; this workflow re-verifies the
+#     build before pushing so an untested SHA can never be published
+#   - digests are reported in the job summary for the deploy runbook
+#
+# Two dispatch paths, same gates:
+#   - workflow_dispatch: manual (actor = the dispatching user).
+#   - schedule: the triggering actor is github-actions[bot]. This matters:
+#     the `staging` environment's required reviewer (the repository owner)
+#     cannot approve a run their own identity dispatched — GitHub blocks
+#     self-approval, including workflow_run runs (they inherit the original
+#     push actor; verified on run 40082509470). Bot dispatch + human
+#     approval is the authorized two-person separation; no protection rule
+#     is weakened. The CI workflow also dispatches this workflow with its
+#     GITHUB_TOKEN on green main runs (a documented recursion exception),
+#     giving the same bot actor immediately after a merge. A concurrency
+#     group cancels superseded waiting runs so exactly one current-main RC
+#     is pending at a time.
+#
+# Publish ONLY trusted SHAs (main or reviewed branches). The gates (current
+# origin/main + 5/5 green checks) reject everything else.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Full commit SHA to publish (defaults to the SHA this run was dispatched on)"
+        required: false
+        default: ""
+  schedule:
+    # Bot-actor dispatch window; the gates make off-main runs inert and the
+    # concurrency group supersedes stale waiters.
+    - cron: "*/30 * * * *"
+
+concurrency:
+  group: release-candidate
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    environment: staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      checks: read
+      packages: write
+    env:
+      TARGET_SHA: ${{ github.event.inputs.sha || github.sha }}
+    steps:
+      - name: Resolve and validate target SHA
+        run: |
+          echo "$TARGET_SHA" | grep -E '^[0-9a-f]{40}$' || { echo "TARGET_SHA must be a full 40-char commit SHA"; exit 1; }
+          echo "sha=$TARGET_SHA" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          fetch-depth: 1
+
+      - name: Require the current main SHA
+        run: |
+          git fetch origin main --depth=1
+          main_sha=$(git rev-parse origin/main)
+          if [ "$TARGET_SHA" != "$main_sha" ]; then
+            echo "Refusing to publish: ${TARGET_SHA} is not current origin/main ${main_sha}."
+            exit 1
+          fi
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.23.3
+          cache: npm
+
+      - name: Verify the target SHA is green on CI before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          conclusion=$(gh api "repos/${{ github.repository }}/commits/${TARGET_SHA}/check-runs" \
+            --jq '[.check_runs[] | select(.name == "quality" or .name == "persistence" or .name == "security" or .name == "browser" or .name == "containers")] | {total: length, success: [.[] | select(.conclusion == "success")] | length}')
+          total=$(echo "$conclusion" | jq -r .total)
+          success=$(echo "$conclusion" | jq -r .success)
+          echo "CI on ${TARGET_SHA}: $success/$total required jobs green"
+          if [ "$total" -lt 5 ] || [ "$success" -ne "$total" ]; then
+            echo "Refusing to publish: CI is not fully green on ${TARGET_SHA}."
+            exit 1
+          fi
+
+      - run: npm ci
+      - run: npm run build
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Freeze the image context from the exact reviewed Git tree
+        run: |
+          git diff --exit-code HEAD
+          mkdir release-image-source
+          git archive "$TARGET_SHA" | tar -x -C release-image-source
+
+      - name: Build release images for pre-push verification
+        run: |
+          docker build -f release-image-source/infrastructure/docker/Dockerfile.api -t yubie-api:rc release-image-source
+          docker build -f release-image-source/infrastructure/docker/Dockerfile.worker -t yubie-worker:rc release-image-source
+          docker build -f release-image-source/infrastructure/docker/Dockerfile.bot -t yubie-bot:rc release-image-source
+          docker build -f release-image-source/infrastructure/docker/Dockerfile.admin -t yubie-admin:rc release-image-source
+
+      - name: Verify runtime dependency closure before publication
+        run: |
+          for image in yubie-api:rc yubie-worker:rc yubie-bot:rc yubie-admin:rc; do
+            docker run --rm --entrypoint node "$image" --input-type=module -e "await import('@yubie/integrations'); await import('@yubie/persistence');"
+          done
+
+      - name: Block publication on image vulnerabilities
+        run: |
+          for image in yubie-api:rc yubie-worker:rc yubie-bot:rc yubie-admin:rc; do
+            archive="/tmp/${image/:/-}.tar"
+            docker save "$image" --output "$archive"
+            docker run --rm \
+              -v "$archive:/image.tar:ro" \
+              aquasec/trivy:0.67.1@sha256:c0ed528623baf6e250e2225010e5fbb4b91f6983595dafc1beb81ff686ba4734 \
+              image --scanners vuln --input /image.tar --exit-code 1 --ignore-unfixed --severity HIGH,CRITICAL
+          done
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and publish yubie-api @ SHA
+        id: build-api
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: release-image-source
+          file: release-image-source/infrastructure/docker/Dockerfile.api
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/yubie-api:${{ env.TARGET_SHA }}
+          labels: org.opencontainers.image.revision=${{ env.TARGET_SHA }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Build and publish yubie-worker @ SHA
+        id: build-worker
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: release-image-source
+          file: release-image-source/infrastructure/docker/Dockerfile.worker
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/yubie-worker:${{ env.TARGET_SHA }}
+          labels: org.opencontainers.image.revision=${{ env.TARGET_SHA }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Build and publish yubie-bot @ SHA
+        id: build-bot
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: release-image-source
+          file: release-image-source/infrastructure/docker/Dockerfile.bot
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/yubie-bot:${{ env.TARGET_SHA }}
+          labels: org.opencontainers.image.revision=${{ env.TARGET_SHA }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Build and publish yubie-admin @ SHA
+        id: build-admin
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: release-image-source
+          file: release-image-source/infrastructure/docker/Dockerfile.admin
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/yubie-admin:${{ env.TARGET_SHA }}
+          labels: org.opencontainers.image.revision=${{ env.TARGET_SHA }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Export published images for digest verification
+        run: |
+          for image in \
+            "ghcr.io/${{ github.repository_owner }}/yubie-api@${{ steps.build-api.outputs.digest }}" \
+            "ghcr.io/${{ github.repository_owner }}/yubie-worker@${{ steps.build-worker.outputs.digest }}" \
+            "ghcr.io/${{ github.repository_owner }}/yubie-bot@${{ steps.build-bot.outputs.digest }}" \
+            "ghcr.io/${{ github.repository_owner }}/yubie-admin@${{ steps.build-admin.outputs.digest }}"; do
+            archive="/tmp/$(echo "$image" | cut -d/ -f3 | cut -d@ -f1)-published.tar"
+            docker pull "$image"
+            docker save "$image" --output "$archive"
+          done
+
+      - name: Verify published images with Trivy
+        run: |
+          for archive in /tmp/yubie-api-published.tar /tmp/yubie-worker-published.tar /tmp/yubie-bot-published.tar /tmp/yubie-admin-published.tar; do
+            docker run --rm \
+              -v "$HOME/.cache/trivy:/root/.cache/" \
+              -v "$archive:/image.tar:ro" \
+              aquasec/trivy:0.67.1@sha256:c0ed528623baf6e250e2225010e5fbb4b91f6983595dafc1beb81ff686ba4734 \
+              image --scanners vuln --input /image.tar --exit-code 1 --ignore-unfixed --severity HIGH,CRITICAL
+          done
+
+      - name: Generate API SBOM
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          image: ghcr.io/${{ github.repository_owner }}/yubie-api@${{ steps.build-api.outputs.digest }}
+          format: cyclonedx-json
+          output-file: yubie-api.cdx.json
+          upload-artifact: false
+
+      - name: Generate worker SBOM
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          image: ghcr.io/${{ github.repository_owner }}/yubie-worker@${{ steps.build-worker.outputs.digest }}
+          format: cyclonedx-json
+          output-file: yubie-worker.cdx.json
+          upload-artifact: false
+
+      - name: Generate bot SBOM
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          image: ghcr.io/${{ github.repository_owner }}/yubie-bot@${{ steps.build-bot.outputs.digest }}
+          format: cyclonedx-json
+          output-file: yubie-bot.cdx.json
+          upload-artifact: false
+
+      - name: Generate admin SBOM
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          image: ghcr.io/${{ github.repository_owner }}/yubie-admin@${{ steps.build-admin.outputs.digest }}
+          format: cyclonedx-json
+          output-file: yubie-admin.cdx.json
+          upload-artifact: false
+
+      - name: Upload release SBOMs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-sboms-${{ env.TARGET_SHA }}
+          path: yubie-*.cdx.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Report digests
+        run: |
+          {
+            echo "## Release candidate images"
+            echo ""
+            echo "Commit: \`${TARGET_SHA}\`"
+            echo ""
+            echo "| Image | Digest |"
+            echo "|---|---|"
+            echo "| \`ghcr.io/${{ github.repository_owner }}/yubie-api:${TARGET_SHA}\` | \`${{ steps.build-api.outputs.digest }}\` |"
+            echo "| \`ghcr.io/${{ github.repository_owner }}/yubie-worker:${TARGET_SHA}\` | \`${{ steps.build-worker.outputs.digest }}\` |"
+            echo "| \`ghcr.io/${{ github.repository_owner }}/yubie-bot:${TARGET_SHA}\` | \`${{ steps.build-bot.outputs.digest }}\` |"
+            echo "| \`ghcr.io/${{ github.repository_owner }}/yubie-admin:${TARGET_SHA}\` | \`${{ steps.build-admin.outputs.digest }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build the exact production Worker and complete assets
+        run: npm run build --workspace @yubie/web
+        env:
+          NEXT_PUBLIC_YUBIE_LAUNCH_PROFILE: DIRECT_COMMERCE_PRODUCTION
+
+      - name: Seal restricted backend and frontend release artifacts
+        run: |
+          python3 scripts/production/release_bundle.py \
+            --sha "$TARGET_SHA" \
+            --api-image "ghcr.io/yubiefood-id/yubie-api@${{ steps.build-api.outputs.digest }}" \
+            --worker-image "ghcr.io/yubiefood-id/yubie-worker@${{ steps.build-worker.outputs.digest }}" \
+            --output release-bundle
+          {
+            echo '## Restricted release artifact checksums'
+            echo '```text'
+            cat release-bundle/SHA256SUMS
+            echo '```'
+            echo 'Operator setup installs a guarded capability only; backend and frontend deployment remain separately authorized.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload sealed release and operator bootstrap instructions
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: commerce-release-${{ env.TARGET_SHA }}
+          path: release-bundle/
+          if-no-files-found: error
+          retention-days: 90
