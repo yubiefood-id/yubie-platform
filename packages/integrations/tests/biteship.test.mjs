@@ -118,6 +118,30 @@ test("getRates maps provider pricing onto neutral pickup-aware rates", async () 
   assert.ok(fetchFn.calls[0].url.startsWith("https://api.biteship.com/v1/rates/couriers"));
 });
 
+test("getRates recognizes same-day service classes and case-insensitive legacy service codes", async () => {
+  const standard = RATES_BODY.pricing[0];
+  const pricing = [
+    { ...standard, courier_service_code: "reg", service_type: "standard" },
+    { ...standard, courier_service_code: "best", service_type: "overnight" },
+    { ...standard, courier_service_code: "sds", service_type: "same_day" },
+    { ...standard, courier_service_code: "express_bike", service_type: " SAME_DAY " },
+    { ...standard, courier_service_code: "car", service_type: "instant" },
+    { ...standard, courier_service_code: "GRAB_SAME_DAY", service_type: null },
+    { ...standard, courier_service_code: "GOJEK_INSTANT", service_type: null },
+  ];
+  const result = await provider(fakeFetch([{ body: { ...RATES_BODY, pricing } }])).getRates({
+    origin: { latitude: -6.3, longitude: 106.8 },
+    destination: { latitude: -6.31, longitude: 106.81 },
+    items: RATE_ITEMS,
+  });
+  assert.ok(result.ok);
+  assert.deepEqual(result.value.map(rate => [rate.courierServiceCode, rate.deliveryType]), [
+    ["reg", "scheduled"], ["best", "scheduled"], ["sds", "now"],
+    ["express_bike", "now"], ["car", "now"], ["GRAB_SAME_DAY", "now"], ["GOJEK_INSTANT", "now"],
+  ]);
+  assert.ok(result.value.every(rate => rate.availableForPickup));
+});
+
 test("createBooking pins pickup collection, coordinates and reference identity", async () => {
   const fetchFn = fakeFetch([{ body: ORDER_BODY }]);
   const result = await provider(fetchFn).createBooking({
