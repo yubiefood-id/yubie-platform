@@ -88,7 +88,10 @@ export class BiteshipShippingProvider implements ShippingProviderPort {
       const serviceCode = stringOrNull(row.courier_service_code);
       if (price === null || !company || !serviceCode) continue;
       const serviceType = stringOrNull(row.service_type);
-      const instant = serviceType?.toLowerCase() === "instant" || /(^|_)(instant|same_day)/.test(serviceCode);
+      // Preserve the existing quote-policy classification. This is not a booking pickup schedule.
+      const normalizedServiceType = serviceType?.trim().toLowerCase();
+      const instant = normalizedServiceType === "instant" || normalizedServiceType === "same_day"
+        || /(^|_)(instant|same_day)/i.test(serviceCode);
       rates.push({
         courierCompany: company,
         courierName: stringOrNull(row.courier_name),

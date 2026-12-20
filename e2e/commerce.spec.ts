@@ -27,6 +27,7 @@ test.beforeEach(async ({ page,context }) => {
   // its own behaviour is pinned in e2e/mock/verified-promotion.spec.ts.
   await page.addInitScript(() => sessionStorage.setItem("yubie.promo.dismissed.v1", "1"));
   await page.route("**/api/promotions/welcome", route => route.fulfill({json:{ok:true,data:{available:false}}}));
+  await context.route("**/api/shipping/coverage",route=>route.fulfill({json:{ok:true,data:{policies:[]}}}));
   await context.route("**/api/checkout/session", async (route) => {
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, data: { ready: true,admission:"enabled" } }) });
   });
@@ -161,9 +162,14 @@ for (const path of ["/", "/products"]) {
 }
 
 test("disabled checkout is unavailable rather than a pending payment",async({page})=>{
- await page.route("**/api/checkout",route=>route.fulfill({status:503,json:{ok:false,code:"CHECKOUT_DISABLED"}}));
+ let submissions=0;
+ await page.route("**/api/checkout",route=>{
+   submissions++;
+   return route.fulfill({status:503,json:{ok:false,code:"CHECKOUT_DISABLED"}});
+ });
  await openGuestCheckout(page);await page.getByRole("button",{name:/^Bayar/}).click();
  await expect(page.getByText("Checkout belum tersedia.",{exact:true})).toBeVisible();
+ expect(submissions).toBe(1);
  await expect(page.getByText("Status pembayaran belum dapat dipastikan.",{exact:true})).toHaveCount(0);
 });
 test("unverified stock cannot be added to a cart",async({page})=>{
@@ -225,4 +231,23 @@ test.skip("an ambiguous first outcome never becomes a second payment in another 
    await expect(tab.getByText(/Bayar Rp/)).toHaveCount(0);
  }
  await second.close();
+});
+
+// A second autocomplete during a Pay click can move the button on mobile.
+test("picking a place keeps suggestions closed until the next edit",async({page})=>{
+  const searches:string[]=[];
+  await page.clock.install();
+  await page.route("**/api/locations/autocomplete",route=>{
+    searches.push(route.request().postDataJSON().query);
+    return route.fulfill({json:{ok:true,data:[{id:"place-1",label:"Alamat pengujian lokal, Bogor"}]}});
+  });
+  await openGuestCheckout(page);
+  const search=page.getByRole("textbox",{name:"Cari alamat pengiriman"});
+  await expect(search).toHaveValue("Alamat pengujian lokal, Bogor");
+  await page.clock.fastForward(1000);
+  await expect(page.getByRole("button",{name:/^Bayar Rp/})).toBeEnabled();
+  await expect(page.getByRole("listbox",{name:"Saran alamat"})).toHaveCount(0);
+  await search.fill("Alamat kedua");
+  await expect(page.getByRole("listbox",{name:"Saran alamat"})).toBeVisible();
+  expect(searches).toEqual(["Alamat pengujian","Alamat kedua"]);
 });

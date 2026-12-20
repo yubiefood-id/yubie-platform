@@ -57,3 +57,14 @@ Run relevant workspace tests and CI database suites against isolated PostgreSQL,
 6. Roll back per approved procedure and compatible schema/manifest if unsafe; keep immutable events/reconciliation. Restore only with explicit authority, no destructively testing production. Observe before reopen.
 
 References: [controlled release](../production/2026-10-26/CONTROLLED_RELEASE.md), [release and rollback](../operations/RELEASE_AND_ROLLBACK.md), [CI](../../.github/workflows/ci.yml), [candidate workflow](../../.github/workflows/release-candidate.yml). Review exact current workflow rather than treating this handbook as permission to run it.
+
+## Verify distinct CI jobs before requesting publication
+
+From a trusted checkout with read-only GitHub CLI access to Actions and repository metadata, supply the full expected main SHA and numeric CI push run ID.
+
+~~~sh
+node --test scripts/tests/ci-evidence.test.mjs
+node scripts/verify-ci-evidence.mjs "$EXPECTED_SHA" "$CI_RUN_ID"
+~~~
+
+Expect a verified run and attempt. Stop on any error. Inspect missing, duplicate or mixed-attempt jobs and require a complete successful run on current main. The helper deliberately rejects incomplete pages over 100 jobs. Retain the run URL and verification timestamp and recheck the main tip at approval. This advisory command cannot enforce the protected workflow, verify artifact contents or grant publication. Keep publication blocked while count-only workflow verification remains unresolved.

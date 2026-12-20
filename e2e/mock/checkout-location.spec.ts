@@ -85,3 +85,56 @@ test("an uncovered GPS city prices honestly without a manual city field", async 
   await expect(page.getByRole("combobox", { name: "Kota", exact: true })).toHaveCount(0);
   await expect(page.getByText(/Gratis ongkir \(Rp0\) saat ini tersedia untuk: Kabupaten Bogor\. Di luar area itu/)).toBeVisible();
 });
+
+test("a changed address cannot use a prior rate while replacement rates are pending", async ({ page }) => {
+  let unblock!: () => void;
+  const pending = new Promise<void>(resolve => { unblock = resolve; });
+  await page.route("**/api/checkout/quote", route => route.fulfill({ json: { ok: true, data: {
+    subtotalAmount: 9000, discountAmount: 0, shippingAmount: null, totalAmount: null,
+    currency: "IDR", stockAvailable: true, shippingAvailable: false,
+  } } }));
+  let initial = true;
+  await page.route("**/api/shipping/rates", async route => {
+    const changed = !initial;
+    initial = false;
+    if (changed) {
+      await pending;
+      if (route.request().postDataJSON().delivery.address === "Jl. Tujuan Baru No. 10") {
+        // The B request was cancelled when the customer returned to A.
+        await route.abort().catch(() => {});
+        return;
+      }
+    }
+    const options = [{ quoteId: changed ? "second" : "first", courierCompany: "JNE",
+      courierServiceCode: "REG", courierServiceName: changed ? "Pengganti" : "Reguler", totalShippingIdr: 12000 }];
+    await route.fulfill({ json: { ok: true, data: { shipping: { mode: "courier", options } } } });
+  });
+  await page.goto("/products");
+  await page.getByRole("button", { name: "Tambah", exact: true }).first().click();
+  await page.goto("/checkout");
+  await page.getByLabel("Email").fill("rates@example.invalid");
+  await page.getByLabel("No. WhatsApp").fill("080000000000");
+  await page.getByRole("button", { name: "📍 Aktifkan lokasi saya" }).click();
+  const oldRate = page.getByRole("radio", { name: /Reguler/ });
+  const pay = page.locator('.checkout-form button[type="submit"]');
+  await expect(oldRate).toBeChecked();
+  await expect(pay).toBeEnabled();
+  const requested = page.waitForRequest(request => request.url().endsWith("/api/shipping/rates")
+    && request.method() === "POST" && request.postDataJSON().delivery.address === "Jl. Tujuan Baru No. 10");
+  try {
+    await page.getByLabel("Alamat lengkap").fill("Jl. Tujuan Baru No. 10");
+    await requested;
+    await expect(oldRate).toHaveCount(0);
+    await expect(pay).toBeDisabled();
+    const returned = page.waitForRequest(request => request.url().endsWith("/api/shipping/rates")
+      && request.method() === "POST" && request.postDataJSON().delivery.address === REVERSE_BODY.data.label);
+    await page.getByLabel("Alamat lengkap").fill(REVERSE_BODY.data.label);
+    await returned;
+    await expect(oldRate).toHaveCount(0);
+    await expect(pay).toBeDisabled();
+  } finally {
+    unblock();
+  }
+  await expect(page.getByRole("radio", { name: /Pengganti/ })).toBeChecked();
+  await expect(pay).toBeEnabled();
+});

@@ -5,6 +5,9 @@ const variants=[
  ["ppang","mini",9000],["ppang","maxi",19000],["ppang","mini-pack-5",42000],["mie","single",16000],["mie","pack-3",45000],
 ] as const;
 export async function syntheticCommerceReads(target:BrowserContext|Page) {
+ // Mock checkouts must never load the live Maps SDK or remote map assets.
+ await target.route("https://maps.googleapis.com/**",route=>route.abort());
+ await target.route("https://maps.gstatic.com/**",route=>route.abort());
  await target.route("**/api/catalog/availability",route=>route.fulfill({json:{ok:true,data:variants.map(([productId,sizeId])=>({productId,sizeId,maxQuantity:20,status:"available"}))}}));
  await target.route("**/api/checkout/current",route=>route.fulfill({json:{ok:true,data:null}}));
  await target.route("**/api/checkout/session",route=>route.fulfill({json:{ok:true,data:{ready:true,admission:"enabled"}}}));
