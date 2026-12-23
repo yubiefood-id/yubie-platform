@@ -9,11 +9,16 @@ function fixture() {
     head_repository: repo, head_branch: 'main', event: 'push', head_sha: sha,
     run_attempt: 1, status: 'completed', conclusion: 'success'};
   const jobs = ['quality','security','persistence','browser','containers'].map(name =>
-    ({name, run_id: 19, head_sha: sha, run_attempt: 1, status: 'completed', conclusion: 'success'}));
+    ({name, run_id: 19, head_sha: sha, status: 'completed', conclusion: 'success'}));
   return {run, jobs};
 }
 test('five distinct successful jobs on the trusted main push', () => {
   assert.equal(verifyCI(fixture(), sha, 2), true);
+});
+test('accept a matching optional job attempt', () => {
+  const x = fixture();
+  x.jobs[0].run_attempt = x.run.run_attempt;
+  assert.equal(verifyCI(x, sha, 2), true);
 });
 for (const [name, change] of Object.entries({
   'duplicate substitutes for persistence': x => x.jobs[2].name = 'quality',
@@ -26,7 +31,8 @@ for (const [name, change] of Object.entries({
   'wrong event': x => x.run.event = 'pull_request',
   'wrong SHA': x => x.run.head_sha = 'b'.repeat(40),
   'mixed run': x => x.jobs[0].run_id++,
-  'mixed attempt': x => x.jobs[2].run_attempt++,
+  'mixed attempt': x => x.jobs[2].run_attempt = 2,
+  'malformed explicit attempt': x => x.jobs[2].run_attempt = null,
   'mixed SHA': x => x.jobs[1].head_sha = 'c'.repeat(40),
   'skipped': x => x.jobs[1].conclusion = 'skipped',
   'failed run': x => x.run.conclusion = 'failure',
@@ -92,6 +98,7 @@ else { console.error('Unexpected endpoint: '+path); process.exit(1); }
   assert.equal(explicit.status,0,explicit.stderr);
   for (const [change, pattern] of [
     [x => x.page.jobs[2].name='quality', /ambiguous or unsuccessful job/],
+    [x => x.page.jobs[2].run_attempt=2, /ambiguous or unsuccessful job/],
     [x => x.page.total_count++, /Incomplete jobs page/],
     [x => x.selection.total_count=0, /Missing or ambiguous/],
     [x => x.selection.total_count=2, /Missing or ambiguous/],
