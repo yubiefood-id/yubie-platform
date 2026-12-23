@@ -15,7 +15,11 @@ export function verifyCI({run, jobs}, sha, workflowId) {
     const matches = jobs.filter(job => job.name === name);
     const [job] = matches;
     if (matches.length !== 1 || job.run_id !== run.id || job.head_sha !== sha ||
-        job.run_attempt !== run.run_attempt || job.status !== 'completed' || job.conclusion !== 'success')
+        // Attempt identity is provided by the exact-attempt jobs endpoint.
+        // GitHub's documented job response can omit run_attempt; reject an
+        // explicitly present value if it contradicts the selected attempt.
+        (Object.hasOwn(job, 'run_attempt') && job.run_attempt !== run.run_attempt) ||
+        job.status !== 'completed' || job.conclusion !== 'success')
       throw Error('Missing, ambiguous or unsuccessful job on this attempt: '+name);
   }
   return true;
