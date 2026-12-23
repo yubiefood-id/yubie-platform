@@ -1,4 +1,4 @@
-// Read-only qualification check. Run from a trusted checkout. Does not publish or approve.
+// Read-only CI provenance check. Run from a trusted checkout. Does not publish or approve.
 import {execFileSync} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
 const repository = 'yubiefood-id/yubie-platform';
@@ -21,18 +21,32 @@ export function verifyCI({run, jobs}, sha, workflowId) {
   return true;
 }
 
+export function selectRunId(page) {
+  if (!Array.isArray(page.workflow_runs) || page.total_count !== 1 ||
+      page.workflow_runs.length !== 1 || !Number.isSafeInteger(page.workflow_runs[0]?.id) ||
+      page.workflow_runs[0].id < 1) throw Error('Missing or ambiguous successful main CI run');
+  return String(page.workflow_runs[0].id);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [sha, id] = process.argv.slice(2);
-  if (!/^[0-9a-f]{40}$/.test(sha) || !/^[1-9][0-9]*$/.test(id))
-    throw Error('Expected full main SHA and numeric Actions run ID');
+  const [sha, requestedId] = process.argv.slice(2);
+  if (!/^[0-9a-f]{40}$/.test(sha) || (requestedId !== undefined && !/^[1-9][0-9]*$/.test(requestedId)))
+    throw Error('Expected full main SHA and optional numeric Actions run ID');
   const api = path => JSON.parse(execFileSync('gh', ['api','--hostname','github.com','repos/'+repository+'/'+path],
     {encoding:'utf8',maxBuffer: 8 * 1024 * 1024}));
   const workflow = api('actions/workflows/ci.yml');
+  const id = requestedId ?? selectRunId(api('actions/workflows/ci.yml/runs?head_sha='+sha+
+    '&branch=main&event=push&status=success&per_page=100'));
   const run = api('actions/runs/'+id);
   if (String(run.id) !== id) throw Error('Run identity changed');
-  const page = api('actions/runs/'+id+'/jobs?filter=latest&per_page=100');
+  if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) throw Error('Invalid run attempt');
+  const page = api('actions/runs/'+id+'/attempts/'+run.run_attempt+'/jobs?per_page=100');
   if (page.total_count !== page.jobs.length) throw Error('Incomplete jobs page');
   verifyCI({run,jobs:page.jobs},sha,workflow.id);
+  const latestRun = api('actions/runs/'+id);
+  if (latestRun.id !== run.id || latestRun.run_attempt !== run.run_attempt)
+    throw Error('CI run or attempt changed during verification');
+  verifyCI({run:latestRun,jobs:page.jobs},sha,workflow.id);
   if (api('branches/main').commit.sha !== sha) throw Error('Main advanced');
   console.log('Verified CI evidence for '+sha+' run '+id+' attempt '+run.run_attempt);
 }
