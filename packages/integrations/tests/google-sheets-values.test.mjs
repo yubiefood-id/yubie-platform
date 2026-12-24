@@ -93,6 +93,23 @@ test("shadow comparison reports in sync, would update and divergence per record"
   assert.throws(() => compareProjection(schema, [...expectedRows, expected("LEAD-1", 1)], sheet.value), RangeError);
 });
 
+test("integer columns admit whole numbers or unknown, never decimals or numeric text", () => {
+  const orders = defineProjectionSchema({ view: "sales.orders", tab: "Orders", schemaVersion: 1, businessColumns: ["order_id", "channel", "order_status", "payment_status", "total"], integerColumns: ["total"] });
+  assert.deepEqual([...orders.integerColumns], ["total"]);
+  const header = [...orders.columns];
+  const row = (total) => ["ORDER-TEST-1", 1, "2026-12-24T00:00:00Z", null, "current", "ORDER-TEST-1", "first_party", "paid", "succeeded", total];
+  assert.equal(parseProjectionTable(orders, [header, row(150000)]).ok, true);
+  assert.equal(parseProjectionTable(orders, [header, row(null)]).ok, true);
+  assert.equal(parseProjectionTable(orders, [header, row(12.5)]).code, "invalid_cell");
+  assert.equal(parseProjectionTable(orders, [header, row("150000")]).code, "invalid_cell");
+  const business = { order_id: "ORDER-TEST-1", channel: "first_party", order_status: "paid", payment_status: "succeeded", total: 150000 };
+  const input = { recordId: "ORDER-TEST-1", version: 1, sourceUpdatedAtUtc: "2026-12-24T00:00:00Z", syncStatus: "current", business };
+  assert.equal(encodeRowForRawWrite(orders, buildExpectedRow(orders, input))[9], 150000);
+  assert.throws(() => buildExpectedRow(orders, { ...input, business: { ...business, total: 12.5 } }), RangeError);
+  assert.throws(() => defineProjectionSchema({ ...base, integerColumns: ["record_id"] }), RangeError);
+  assert.throws(() => defineProjectionSchema({ ...base, integerColumns: ["missing_column"] }), RangeError);
+});
+
 test("RAW encoding keeps formula-looking text inert and expected rows are validated", () => {
   const row = expected("LEAD-1", 1, { next_action: "=SUM(A1:A2)" });
   assert.equal(encodeRowForRawWrite(schema, row)[8], "=SUM(A1:A2)");

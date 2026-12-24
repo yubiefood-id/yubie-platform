@@ -22,9 +22,17 @@ export interface ProjectionSchema {
   readonly tab: string;
   readonly schemaVersion: number;
   readonly columns: readonly string[];
+  /** Columns that must hold a whole number (IDR amounts, quantities) or unknown; never a decimal or numeric text. */
+  readonly integerColumns: readonly string[];
 }
 
-export function defineProjectionSchema(input: { view: string; tab: string; schemaVersion: number; businessColumns: readonly string[] }): ProjectionSchema {
+export function defineProjectionSchema(input: {
+  view: string;
+  tab: string;
+  schemaVersion: number;
+  businessColumns: readonly string[];
+  integerColumns?: readonly string[];
+}): ProjectionSchema {
   if (!VIEW_PATTERN.test(input.view)) throw new RangeError(`Invalid projection view: ${input.view}`);
   if (!SHEETS_TAB_PATTERN.test(input.tab)) throw new RangeError(`Invalid projection tab: ${input.tab}`);
   if (!Number.isSafeInteger(input.schemaVersion) || input.schemaVersion < 1) throw new RangeError("Projection schema version must be a positive integer");
@@ -34,7 +42,21 @@ export function defineProjectionSchema(input: { view: string; tab: string; schem
     if (RESTRICTED_COLUMN_PATTERN.test(column)) throw new RangeError(`Restricted column may not be projected: ${column}`);
   }
   if (new Set(input.businessColumns).size !== input.businessColumns.length) throw new RangeError("Duplicate business column");
-  return { view: input.view, tab: input.tab, schemaVersion: input.schemaVersion, columns: [...PROJECTION_METADATA_COLUMNS, ...input.businessColumns] };
+  const integerColumns = input.integerColumns ?? [];
+  if (new Set(integerColumns).size !== integerColumns.length || !integerColumns.every((column) => input.businessColumns.includes(column))) {
+    throw new RangeError("Integer columns must be unique business columns");
+  }
+  return {
+    view: input.view,
+    tab: input.tab,
+    schemaVersion: input.schemaVersion,
+    columns: [...PROJECTION_METADATA_COLUMNS, ...input.businessColumns],
+    integerColumns: [...integerColumns],
+  };
+}
+
+function isWholeNumberOrNull(cell: SheetsCell): boolean {
+  return cell === null || (typeof cell === "number" && Number.isSafeInteger(cell));
 }
 
 type CellCheck = { ok: true; cell: SheetsCell } | { ok: false; code: "invalid_cell" | "formula_cell" };
@@ -105,6 +127,7 @@ export function parseProjectionTable(schema: ProjectionSchema, values: readonly 
     for (const column of schema.columns) {
       const normalized = normalizeSheetCell(source[names.indexOf(column)]);
       if (!normalized.ok) return failed(normalized.code, rowNumber, column);
+      if (schema.integerColumns.includes(column) && !isWholeNumberOrNull(normalized.cell)) return failed("invalid_cell", rowNumber, column);
       cells.push(normalized.cell);
     }
     const recordId = cells[0];
@@ -148,7 +171,11 @@ export function buildExpectedRow(schema: ProjectionSchema, input: {
   const normalized = cells.map((cell) => normalizeTrustedCell(cell));
   const rejected = normalized.find((result) => !result.ok);
   if (rejected && !rejected.ok) throw new RangeError(`Invalid cell for ${input.recordId}: ${rejected.code}`);
-  return { recordId: input.recordId, version: input.version, cells: normalized.map((result) => (result.ok ? result.cell : null)) };
+  const resolved = normalized.map((result) => (result.ok ? result.cell : null));
+  schema.columns.forEach((column, index) => {
+    if (schema.integerColumns.includes(column) && !isWholeNumberOrNull(resolved[index] ?? null)) throw new RangeError(`Invalid cell for ${input.recordId}: ${column} must be a whole number`);
+  });
+  return { recordId: input.recordId, version: input.version, cells: resolved };
 }
 
 /** Validates an expected row and returns its cells unchanged, ready for a RAW `values:batchUpdate`. */
@@ -156,9 +183,11 @@ export function encodeRowForRawWrite(schema: ProjectionSchema, row: ExpectedRow)
   if (!RECORD_ID_PATTERN.test(row.recordId) || !Number.isSafeInteger(row.version) || row.version < 1 || row.cells.length !== schema.columns.length) {
     throw new RangeError(`Invalid expected row: ${row.recordId}`);
   }
-  return row.cells.map((cell) => {
+  return row.cells.map((cell, index) => {
     const normalized = normalizeTrustedCell(cell);
     if (!normalized.ok) throw new RangeError(`Invalid cell for ${row.recordId}: ${normalized.code}`);
+    const column = schema.columns[index] ?? "";
+    if (schema.integerColumns.includes(column) && !isWholeNumberOrNull(normalized.cell)) throw new RangeError(`Invalid cell for ${row.recordId}: ${column} must be a whole number`);
     return normalized.cell;
   });
 }
