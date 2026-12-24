@@ -16,6 +16,9 @@ test("shipment state machine only allows legal transitions", () => {
   assert.equal(canTransitionShipment("ready", "booking_pending"), true);
   assert.equal(canTransitionShipment("ready", "held"), true);
   assert.equal(canTransitionShipment("ready", "cancelled"), true);
+  // A dispatch attempt that may have reached the provider can be discovered
+  // before any booking exists; it is held for reconciliation, never re-armed.
+  assert.equal(canTransitionShipment("ready", "booking_unknown"), true);
   assert.equal(canTransitionShipment("booking_pending", "booked"), true);
   assert.equal(canTransitionShipment("booking_pending", "booking_unknown"), true);
   assert.equal(canTransitionShipment("booking_pending", "failed"), true);
@@ -37,6 +40,8 @@ test("shipment state machine only allows legal transitions", () => {
   assert.equal(canTransitionShipment("delivered", "returned"), true);
   assert.equal(canTransitionShipment("held", "ready"), true);
   assert.equal(canTransitionShipment("held", "cancelled"), true);
+  assert.equal(canTransitionShipment("held", "booking_unknown"), true);
+  assert.equal(canTransitionShipment("held", "booked"), false, "a hold is reconciled through booking_unknown, never booked directly");
   // Ops may retry a failed booking with a new dispatch generation.
   assert.equal(canTransitionShipment("failed", "ready"), true);
 

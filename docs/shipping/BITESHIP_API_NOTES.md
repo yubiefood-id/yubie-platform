@@ -134,3 +134,62 @@ Proven against `https://api.biteship.com` (account "yubiefood", test key):
   is a dashboard action (owner, one click) per Biteship's help guide.
 Reproducible via the manual workflow `.github/workflows/biteship-sandbox-probe.yml`
 (environment `biteship-sandbox`, secret `BITESHIP_SANDBOX_API_KEY`).
+
+## Public-contract re-verification — 2026-12-24 (COM-03, documentation pages only)
+
+Read from the public documentation; **no provider request was made and no
+account setting was observed**. Account-specific behaviour stays UNKNOWN.
+
+Sources: `biteship.com/en/docs/api/webhook/overview`,
+`/en/docs/sandbox`, `/en/docs/api/orders/overview`,
+`/en/docs/api/orders/retrieve`, `/en/docs/api/orders/error`, `/en/docs/errors`,
+`/en/docs/api/changelog`.
+
+Confirmed, matching the adapter:
+
+- Webhook authentication is a dashboard-configured key and secret, sent as one
+  header (key as the name, secret as the value). There is no HMAC.
+- Adding a webhook sends an **empty-body** verification POST that must get a
+  2xx. Our route answers 202 to an unparseable body, so registration succeeds.
+- `POST /v1/orders` returns `40002060` when a reference id was already used.
+- `GET /v1/orders/:id` returns `reference_id` (documented as nullable). There
+  is no endpoint to retrieve an order by reference.
+- `POST /v1/orders/:id/cancel` exists. The status table marks `confirmed`,
+  `scheduled`, `allocated` and `picking_up` as still deletable; from `picked`
+  onward an order is not. Eligible cancel statuses are therefore a provider
+  question, not something to infer.
+- Monthly Orders quota has no overage: `422` / `42200000` stops the order.
+
+Not in our earlier notes:
+
+- **Retries are off by default.** With retries on, at most three follow-ups are
+  sent 1, 5 and 30 minutes after the first attempt, carrying the same
+  `X-Biteship-Delivery-Id`. A missed event therefore cannot be assumed to be
+  redelivered; recovery has to come from an authoritative read.
+- Every delivery carries `X-Biteship-Delivery-Id` and
+  `X-Biteship-Delivery-Attempt`. The endpoint must answer within 45 seconds.
+- Webhooks originate from `43.218.194.247`.
+- Changelog 2026-11-23: create order returns `40002070` for a courier that is
+  not activated in Courier Integration (rates return `40001070`).
+
+Open discrepancies — recorded, **not changed**. Each needs provider
+confirmation, fixtures and independent review before the adapter is altered:
+
+1. **Order status vocabulary.** The Order API documents `confirmed,
+   scheduled, allocated, picking_up, picked, cancelled, on_hold, in_transit,
+   dropping_off, return_in_transit, returned, rejected, disposed,
+   courier_not_found, delivered`. The adapter maps `confirmed, being_picked_up,
+   picked, in_transit, delivered, cancelled, cancelled_by_admin,
+   cancelled_by_shipper, lost, returned`. `picking_up` is not mapped, and the
+   adverse outcomes `courier_not_found`, `rejected` and `disposed` are
+   currently ignored rather than raised as exceptions. They are counted and
+   logged as unmapped; nothing is guessed.
+2. **Throttling.** The adapter treats `429` (and `409`) as an unknown outcome
+   and holds the dispatch. The Errors page describes `429` as throttling with
+   "wait and retry". Which reading is right decides whether a throttled create
+   is retried or held for reconciliation.
+3. **Error body shape.** The adapter reads `error.code`. The Errors page shows
+   a plain string `error` for generic 4xx responses and a top-level numeric
+   `code` for subscription errors. If order errors ever arrive in either of
+   those shapes, the reference-conflict recovery is not recognised and the
+   response is treated as a plain refusal.
