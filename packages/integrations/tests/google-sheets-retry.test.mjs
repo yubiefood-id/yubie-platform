@@ -49,6 +49,29 @@ test("a non-retryable failure stops immediately and an ambiguous write outcome i
   assert.equal(writes.length, 1);
 });
 
+test("a quota budget without its request kind fails closed instead of being ignored", async () => {
+  const budget = new SheetsQuotaBudget({ readsPerMinute: 60, writesPerMinute: 60 });
+  const sent = [];
+  await assert.rejects(runWithSheetsRetry({ attempts: 1, budget, operation: async () => { sent.push(1); return "TEST_ONLY_ROWS"; } }), RangeError);
+  await assert.rejects(runWithSheetsRetry({ attempts: 1, budgetKind: "read", operation: async () => { sent.push(1); return "TEST_ONLY_ROWS"; } }), RangeError);
+  assert.equal(sent.length, 0);
+});
+
+test("the retry loop waits for a quota slot before sending again", async () => {
+  let now = 0;
+  const sleeps = [];
+  const outcome = await runWithSheetsRetry({
+    attempts: 2,
+    budget: new SheetsQuotaBudget({ readsPerMinute: 1, writesPerMinute: 1 }, () => now),
+    budgetKind: "read",
+    sleep: async (ms) => { sleeps.push(ms); now += ms; },
+    random: () => 0,
+    operation: async (attempt) => (attempt === 1 ? { retry: "rate_limited" } : "TEST_ONLY_ROWS"),
+  });
+  assert.deepEqual(outcome, { ok: true, value: "TEST_ONLY_ROWS", attempts: 2 });
+  assert.deepEqual(sleeps, [1000, 59_000]);
+});
+
 test("the quota budget keeps reads and writes separately below sixty per minute", () => {
   let now = 1_000_000;
   const budget = new SheetsQuotaBudget({ readsPerMinute: 60, writesPerMinute: 60 }, () => now);

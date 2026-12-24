@@ -108,6 +108,8 @@ function isRetrySignal<T>(value: T | SheetsRetrySignal): value is SheetsRetrySig
  */
 export async function runWithSheetsRetry<T>(options: SheetsRetryOptions<T>): Promise<SheetsRetryOutcome<T>> {
   if (!Number.isSafeInteger(options.attempts) || options.attempts < 1) throw new RangeError("Retry attempts must be a positive integer");
+  // A budget that cannot be applied must not be ignored: that would silently lift the quota cap.
+  if ((options.budget === undefined) !== (options.budgetKind === undefined)) throw new RangeError("A quota budget and its request kind must be configured together");
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   for (let attempt = 1; attempt <= options.attempts; attempt++) {
     if (options.budget && options.budgetKind) {
