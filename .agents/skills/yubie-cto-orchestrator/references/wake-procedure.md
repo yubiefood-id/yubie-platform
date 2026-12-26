@@ -6,7 +6,7 @@ One Wake is one fresh session. Nothing carries over in memory; Beads and GitHub 
 
 | Read | Command or tool | If it fails |
 |---|---|---|
-| The rule file | `git show origin/main:docs/operations-os/16-cto-loop.md` | post "rules missing", stop |
+| The rule file | `git fetch origin main`, then `git show origin/main:docs/operations-os/16-cto-loop.md` (a scheduled Wake runs in its own fresh T3 worktree, so the fetch matters) | post "rules missing", stop |
 | Ready Goals | `bd ready` | lock: retry once after 30 s; still failing: "Beads unavailable", stop |
 | Run threads | T3 `t3_thread_list` with `titleContains: "Yubie GLM"` | T3 error: post it, stop |
 | Open loop PRs | `gh pr list --label cto-loop --state open --json number,headRefName,headRefOid,statusCheckRollup` | GitHub error: post it, stop |
