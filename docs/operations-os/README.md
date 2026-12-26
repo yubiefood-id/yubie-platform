@@ -27,7 +27,7 @@ Expected benefits: fewer manual copies, clearer responsibility, lower duplicate 
 | [13 — Recovery baseline](13-recovery-baseline.md) | Pinned state, conflicting branches and evidence limits |
 | [14 — Provider contracts](14-provider-contracts.md) | Official sources, account gaps and adapter discrepancies |
 | [15 — Execution and acceptance](15-execution-and-acceptance.md) | Repeatable tests, operator decisions and receipts |
-| [16 — CTO loop](16-cto-loop.md) | Engineering Orchestrator: rules, limits and first Wake (proposed, 7-day test) |
+| [16 — CTO loop](16-cto-loop.md) | Engineering Orchestrator: Wake procedure, limits, drills and kill line (pilot, 28 Dec 2026 to 2 Jan 2027) |
 
 Beginners: chapters 01, 03, 11. Intermediate operators: 03, 05, 07. Engineers: 02, 04–10, 12–16.
 
