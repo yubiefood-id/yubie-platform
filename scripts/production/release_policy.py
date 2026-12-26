@@ -90,7 +90,11 @@ def validate_migration_baseline(actual, expected):
     # [:22] / [:25]: pre-0023 and pre-0026 states (historical upgrade boundaries).
     # [:26]: the deployed d8a660d production state (through 0026_operations_workflows),
     #        the reviewed starting point for the 0027/0028 shipping migrations.
-    require(actual in (expected[:22], expected[:25], expected[:26], expected), "UNREVIEWED_SCHEMA_BASELINE")
+    # [:28]: the 4e799d9 production state deployed on 2026-11-02 (through
+    #        0028_shipping_hardening), per docs/production/2026-11-02/DEPLOYMENT_RECEIPT.md;
+    #        the reviewed starting point for the 0029 dispatch lease protocol.
+    #        Accepting a baseline never approves a release.
+    require(actual in (expected[:22], expected[:25], expected[:26], expected[:28], expected), "UNREVIEWED_SCHEMA_BASELINE")
 
 
 def validate_schema(expected, actual, checks):

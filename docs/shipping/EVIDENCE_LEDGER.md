@@ -88,6 +88,7 @@ changed).
 | Operator release of an unknown outcome with no provider order | IMPLEMENTED + TESTED_PG | rehearsed once by a test, never used for real; no in-app command yet |
 | Public provider contract re-verified | DONE (documentation only) | `BITESHIP_API_NOTES.md`, 2026-12-24. Three open discrepancies recorded, none changed |
 | Release policy for a 29th migration | BLOCKED_OPERATOR | production runs schema 0028; `scripts/production/release_policy.py` accepts only listed deployed baselines, so a reviewed boundary is needed before any release carrying 0029 |
+| Release policy boundary for a 29th migration (26 December 2026) | IMPLEMENTED + TESTED_UNIT | On this branch, unmerged and not yet independently reviewed: `validate_migration_baseline` in `scripts/production/release_policy.py` accepts `expected[:28]`, the deployed 0028 state recorded in the 2026-11-02 deployment receipt, beside `[:22]`, `[:25]`, `[:26]` and the exact match; `[:24]` and `[:27]` stay blocked. Command: `python3 scripts/tests/release_policy_test.py` (14 tests, OK). It resolves the row above only once merged; CI evidence is the pull request's own checks, and accepting a baseline never approves a release |
 | Independent review (A18) | PENDING | not performed at the time of writing |
 | CI on this branch | NOT RUN | local verification only |
 | Sandbox A, delivered (A04) | BLOCKED_EXTERNAL | needs the sandbox key through the `biteship-sandbox` workflow environment and the owner's dashboard simulation |
