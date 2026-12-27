@@ -79,6 +79,7 @@
       "brace-expansion": "1.1.20"
     },
     "cross-spawn": "7.1.1",
+    "papaparse": "5.7.1",
     "fast-uri": "3.1.9",
     "image-size": "2.0.4",
     "next": "16.4.1",
