@@ -33,14 +33,16 @@ name: Release candidate
 # origin/main + one trusted main push CI run and attempt with five distinct
 # successful jobs) reject everything else.
 #
-# Two jobs, one gate each:
+# Two jobs, one gate each. Both run the verifier from the revision this
+# workflow file was loaded from, never from the requested target:
 #   - verify-evidence: read-only. CI dispatches this workflow from its last
 #     job, so the CI run for the target SHA is still completing for a few
 #     seconds. This job waits for that run (bounded), then requires one
 #     trusted run and attempt with five distinct successful jobs. It runs
 #     before the staging reviewer is asked anything.
 #   - publish: waits for the staging approval, runs the same verification
-#     again to catch drift during approval, then builds, scans and publishes.
+#     again to catch drift during approval, then builds, scans, verifies once
+#     more immediately before the first image push, and publishes.
 
 on:
   workflow_dispatch:
@@ -69,14 +71,17 @@ jobs:
     env:
       TARGET_SHA: ${{ github.event.inputs.sha || github.sha }}
     steps:
-      - name: Resolve and validate target SHA
+      # One whole value. A multi-line input must neither pass nor reach a later
+      # step as an environment variable, so nothing is written to GITHUB_ENV.
+      - name: Validate the target SHA as one whole value
+        shell: bash
         run: |
-          echo "$TARGET_SHA" | grep -E '^[0-9a-f]{40}$' || { echo "TARGET_SHA must be a full 40-char commit SHA"; exit 1; }
-          echo "sha=$TARGET_SHA" >> "$GITHUB_ENV"
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "TARGET_SHA must be a full 40-char commit SHA"; exit 1; }
 
+      # The verifier comes from the revision this workflow file was loaded from,
+      # never from the requested target. The target is passed as data only.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ env.TARGET_SHA }}
           fetch-depth: 1
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -104,10 +109,12 @@ jobs:
     env:
       TARGET_SHA: ${{ github.event.inputs.sha || github.sha }}
     steps:
-      - name: Resolve and validate target SHA
+      # One whole value. A multi-line input must neither pass nor reach a later
+      # step as an environment variable, so nothing is written to GITHUB_ENV.
+      - name: Validate the target SHA as one whole value
+        shell: bash
         run: |
-          echo "$TARGET_SHA" | grep -E '^[0-9a-f]{40}$' || { echo "TARGET_SHA must be a full 40-char commit SHA"; exit 1; }
-          echo "sha=$TARGET_SHA" >> "$GITHUB_ENV"
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "TARGET_SHA must be a full 40-char commit SHA"; exit 1; }
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -128,10 +135,19 @@ jobs:
           node-version: 22.23.3
           cache: npm
 
+      # The verifier comes from the revision this workflow file was loaded from,
+      # never from the requested target. The target stays checked out above for
+      # the build and is passed as data only. release-gate is not a workspace and
+      # is not part of any image context.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: release-gate
+          fetch-depth: 1
+
       - name: Verify the target main push CI run before publishing
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/verify-ci-evidence.mjs "$TARGET_SHA"
+        run: node release-gate/scripts/verify-ci-evidence.mjs "$TARGET_SHA"
 
       - run: npm ci
       - run: npm run build
@@ -173,6 +189,14 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+
+      # Main can advance during the build and scan steps above. Check current
+      # main and the verified CI run and attempt once more, immediately before
+      # the first image push, so a superseded candidate pushes nothing.
+      - name: Recheck current main and the verified CI run before the first push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node release-gate/scripts/verify-ci-evidence.mjs "$TARGET_SHA"
 
       - name: Build and publish yubie-api @ SHA
         id: build-api

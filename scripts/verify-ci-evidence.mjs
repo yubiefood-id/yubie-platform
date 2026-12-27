@@ -39,34 +39,50 @@ const usage = 'Usage: node scripts/verify-ci-evidence.mjs <full-main-sha> [run-i
   'Without a run ID, discovery requires exactly one ci.yml main-push run for the SHA.\n' +
   'An explicit run ID skips discovery and that uniqueness check; the supplied run is still\n' +
   'verified against the same repository, workflow, SHA, attempt, job and current-main checks.\n' +
-  '--wait polls a run that is not completed yet, for at most that many seconds.';
+  '--wait polls a run that is not completed yet, for at most that many seconds.\n' +
+  'Each option may be given once, and no other argument is accepted.';
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const args = process.argv.slice(2);
-  const wait = args.find(arg => arg.startsWith('--wait'));
-  const [sha, requestedId] = args.filter(arg => arg !== wait);
-  const waitSeconds = wait === undefined ? 0 : Number(wait.slice('--wait='.length));
-  if (!/^[0-9a-f]{40}$/.test(sha) || (requestedId !== undefined && !/^[1-9][0-9]*$/.test(requestedId)) ||
-      (wait !== undefined && !/^--wait=[1-9][0-9]{0,5}$/.test(wait)))
+  // Strict: at most two positional arguments, the option at most once, nothing else.
+  const positional = [], waits = [];
+  for (const arg of process.argv.slice(2))
+    (arg.startsWith('--wait=') ? waits : positional).push(arg);
+  const [sha, requestedId, ...surplus] = positional;
+  if (surplus.length || waits.length > 1 || !/^[0-9a-f]{40}$/.test(sha) ||
+      (requestedId !== undefined && !/^[1-9][0-9]*$/.test(requestedId)) ||
+      (waits.length === 1 && !/^--wait=[1-9][0-9]{0,5}$/.test(waits[0])))
     throw Error(usage);
-  const api = path => JSON.parse(execFileSync('gh', ['api','--hostname','github.com','repos/'+repository+'/'+path],
-    {encoding:'utf8',maxBuffer: 8 * 1024 * 1024}));
+  const waitSeconds = waits.length ? Number(waits[0].slice('--wait='.length)) : 0;
+  const api = (path, timeout) => JSON.parse(execFileSync('gh', ['api','--hostname','github.com','repos/'+repository+'/'+path],
+    {encoding:'utf8',maxBuffer: 8 * 1024 * 1024,...(timeout === undefined ? {} : {timeout})}));
   const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
   const workflow = api('actions/workflows/ci.yml');
   const id = requestedId ?? selectRunId(api('actions/workflows/ci.yml/runs?head_sha='+sha+
     '&branch=main&event=push&per_page=100'));
-  let run = api('actions/runs/'+id);
-  if (String(run.id) !== id) throw Error('Run identity changed');
+  const readRun = timeout => {
+    const run = api('actions/runs/'+id, timeout);
+    if (String(run.id) !== id) throw Error('Run identity changed');
+    return run;
+  };
+  let run = readRun();
   // CI dispatches the release candidate from its last job, so that run is still
-  // in progress for a few seconds. Wait for it only when asked, and never past
-  // the deadline. The deadline is monotonic, so a wall-clock step cannot
-  // lengthen it, and a run that is not completed is never accepted.
+  // in progress for a few seconds. Wait for it only when asked. The deadline is
+  // monotonic, a poll never outlives the time left, and a completion observed
+  // after the deadline does not count. A run that is not completed is never accepted.
   const now = () => performance.now();
   const deadline = now() + waitSeconds * 1000;
-  while (run.status !== 'completed' && now() < deadline) {
-    sleep(Math.max(0, Math.min(5000, deadline - now())));
-    run = api('actions/runs/'+id);
-    if (String(run.id) !== id) throw Error('Run identity changed');
+  const interval = Math.min(5000, Math.max(100, Math.round(waitSeconds * 50)));
+  while (run.status !== 'completed') {
+    const left = deadline - now();
+    if (left <= 0) break;
+    sleep(Math.min(interval, left));
+    const remaining = deadline - now();
+    if (remaining <= 0) break;
+    let observed;
+    try { observed = readRun(Math.max(1, Math.ceil(remaining))); }
+    catch (error) { if (error.code === 'ETIMEDOUT') break; throw error; }
+    if (now() > deadline) break;
+    run = observed;
   }
   if (run.status !== 'completed' && waitSeconds)
     throw Error('CI run did not complete within '+waitSeconds+' seconds (status '+run.status+')');
