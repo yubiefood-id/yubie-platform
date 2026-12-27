@@ -42,6 +42,21 @@ Record environment, UTC time, observed vs expected, redacted canonical ID, actio
 | CI/CD | Continuous integration and controlled delivery; tests precede approval |
 | Sandbox | Isolated provider test environment; mocks are not genuine provider sandbox |
 | AR/AP | Receivables/payables; actual outstanding balances require evidence |
+| Goal | One row of the chapter 09 backlog, e.g. COM-03, with its accountable role and acceptance statement. Avoid: work package, mission, task |
+| Workstream | The durable lane for one Goal: its state in Beads and at most one active Run. Avoid: stream, session |
+| Run | One worker thread with one branch and one PR, started toward one Goal. Avoid: mission, task, slot, generation, session |
+| Swarm | Short-lived child agents inside one Run for research, review or tests; never spans Goals. Avoid: crew, fleet |
+| Orchestrator | The agent thread woken on a schedule that selects Goals, starts Runs and reports; titled "Yubie CTO" in T3. "CTO" alone means the founder role |
+| Wake | One scheduled activation of the Orchestrator: at most one new Run and one status line. Avoid: tick, cron, mission check |
+| Candidate | A commit on a branch proposed by a Run for Independent Review; it carries one PR. Avoid: result, deliverable |
+| Independent Review | Review of an exact SHA by a reviewer that did not write the change (gate A18): Codex High unless chapter 09 is amended. Avoid: self-review, second look |
+| Engineering-closed | Goal state: every implementation task listed on the Goal's Beads epic is merged to main after Independent Review; unlocks engineering in dependent Goals. Avoid: done, accepted |
+| Gate | One of the 22 acceptance checks A01–A22 in chapter 09. PASS needs a receipt (timestamp, environment, exact SHA/digest, test class, owner, exceptions) and the owner's signature |
+| Blocker | What stops a Run or Gate. EXTERNAL needs owner or provider action and names the exact missing requirement; LOCAL can be fixed by a Run. Avoid: notice |
+| Approval | A harness tool-permission prompt; none exist under Full Access. Not the same as Authorization: the business and production gates that stay binding (FAQ 15) |
+| Publication grant | The owner's dated permission for the loop to push `cto-loop/*` branches and open pull requests. It never covers a merge, release, deployment or activation. Avoid: authorization, which is the business gate |
+| Migration registry | One Beads issue per migration number, allocated by the Orchestrator before a Run writes a migration file. Avoid: provisional number |
+| Timer-started Wake | A Wake with no manual-trigger entry in the owner's attention log. Avoid: unattended run |
 
 ## FAQ
 
