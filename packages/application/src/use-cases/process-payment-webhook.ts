@@ -19,7 +19,9 @@ import { settlePromotionForPayment } from "./verified-promotions.js";
 /** Constant-time comparison for the Xendit x-callback-token. */
 export function tokensMatch(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
-  return timingSafeEqual(Buffer.from(a), Buffer.from(b));
+  // UTF-16LE preserves exact JS string code units, including lone surrogates.
+  // Equal code-unit lengths always produce equal byte lengths for the comparison.
+  return timingSafeEqual(Buffer.from(a, "utf16le"), Buffer.from(b, "utf16le"));
 }
 
 /** What a verified-but-out-of-order event did to durable state. */
