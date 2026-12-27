@@ -65,6 +65,14 @@ class ReleasePolicy(unittest.TestCase):
   expected=[f'{i:04d}_migration.sql' for i in range(1,27)]
   policy.validate_migration_baseline(expected[:25],expected)
   with self.assertRaises(policy.Blocked):policy.validate_migration_baseline(expected[:24],expected)
+ def test_upgrade_accepts_reviewed_0028_baseline_but_not_partial_0024_or_0027_upgrades(self):
+  expected=[f'{i:04d}_migration.sql' for i in range(1,30)]
+  policy.validate_migration_baseline(expected,expected)
+  for accepted in (22,25,26,28):
+   with self.subTest(accepted=accepted):policy.validate_migration_baseline(expected[:accepted],expected)
+  for blocked in (24,27):
+   with self.subTest(blocked=blocked):
+    with self.assertRaisesRegex(policy.Blocked,"^UNREVIEWED_SCHEMA_BASELINE$"):policy.validate_migration_baseline(expected[:blocked],expected)
  def test_rendered_compose_uses_literal_reviewed_images_and_source(self):
   self.assertTrue(hasattr(policy,"render_compose"),"safe compose renderer is missing")
   template=b'image: ${YUBIE_API_IMAGE:-ghcr.io/yubiefood-id/yubie-api:${RELEASE_SHA}}\nworker: ${YUBIE_WORKER_IMAGE:-ghcr.io/yubiefood-id/yubie-worker:${RELEASE_SHA}}\nsha: ${RELEASE_SHA}\n'

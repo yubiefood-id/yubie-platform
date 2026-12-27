@@ -209,6 +209,68 @@ test("ambiguous booking outcomes freeze for reconciliation and never double-book
   }
 });
 
+test("a lost booking answer is recovered from an authenticated provider event by reference, exactly once", { skip: !process.env.DATABASE_URL }, async () => {
+  const { db, cleanup } = await ephemeral();
+  const restoreEnv = setEnv();
+  const originalFetch = globalThis.fetch;
+  try {
+    await seedCourierOrder(db, "ord_recover");
+    const shipments = new persistence.PostgresShipmentRepository(db);
+    await shipments.ensureForPaidOrder({ orderId: "ord_recover", checkoutRef: "ref_ord_recover", shipping: { policy: "courier", amount: 20000, quoteId: "sq_ord_recover" }, currency: "IDR" }, new Date().toISOString());
+    const ops = new persistence.PostgresOperations(db, { writesEnabled: true, checkoutAdmission: "enabled", environment: "test" });
+    await ops.fulfill("packer", "k1", "ord_recover", { expectedVersion: 0, stage: "packing", reason: "TEST_ONLY packing" });
+    await ops.fulfill("packer", "k2", "ord_recover", { expectedVersion: 1, stage: "packed", reason: "TEST_ONLY packed" });
+    // The provider accepted the create, but its answer never came back.
+    let posts = 0;
+    globalThis.fetch = async (url, init) => {
+      if (url.endsWith("/v1/orders") && init?.method === "POST") { posts += 1; const error = new Error("aborted"); error.name = "TimeoutError"; throw error; }
+      return { ok: true, status: 200, json: async () => ({ success: true }) };
+    };
+    await runShipmentDispatch(db, "lost");
+    const reference = (await db.client`SELECT reference_id FROM shipments WHERE order_id='ord_recover'`)[0].reference_id;
+    // The provider's own view of the orders an event may name.
+    const providerOrders = {
+      bs_recovered: { reference_id: reference, status: "confirmed" },
+      bs_other: { reference_id: "ybshp-someone-else-p0-g1", status: "confirmed" },
+    };
+    const reads = [];
+    globalThis.fetch = async (url) => {
+      const id = url.split("/v1/orders/")[1];
+      reads.push(id);
+      return { ok: true, status: 200, json: async () => ({ success: true, id, price: 21000, currency: "IDR", ...providerOrders[id], courier: { tracking_id: "BSL-R", waybill_id: "WYB-RECOVERED", company: "JNE", type: "reg", link: "https://track.example/recovered" } }) };
+    };
+    const inbox = new persistence.PostgresShipmentProviderInbox(db);
+    const statusEvent = (providerOrderId, status, payloadHash) => ({ dedupeKey: `biteship:${providerOrderId}:order.status:${status}:${payloadHash.slice(0, 16)}`, event: "order.status", providerOrderId, waybillId: "WYB-RECOVERED", status, payload: { event: "order.status", order_id: providerOrderId, status, courier_waybill_id: "WYB-RECOVERED", courier_company: "JNE" }, payloadHash });
+    // An order that is not ours never touches the held dispatch.
+    assert.equal(await inbox.receive(statusEvent("bs_other", "confirmed", "d".repeat(64))), "received");
+    await runShipmentNotifications(db, "n0");
+    assert.deepEqual(reads, ["bs_other"], "one authoritative read for the unreferenced order");
+    assert.equal((await db.client`SELECT status FROM shipments WHERE order_id='ord_recover'`)[0].status, "booking_unknown");
+    // The event naming the provider's order for OUR reference recovers it.
+    assert.equal(await inbox.receive(statusEvent("bs_recovered", "confirmed", "c".repeat(64))), "received");
+    await runShipmentNotifications(db, "n1");
+    const recovered = (await db.client`SELECT s.status, s.provider_order_id, s.waybill_id, s.actual_amount_idr, i.state FROM shipments s JOIN shipment_dispatch_intents i ON i.shipment_id=s.id`)[0];
+    assert.deepEqual([recovered.status, recovered.provider_order_id, recovered.waybill_id, Number(recovered.actual_amount_idr), recovered.state], ["booked", "bs_recovered", "WYB-RECOVERED", 21000, "complete"]);
+    assert.equal(posts, 1, "the booking was created once and never re-created");
+    assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM shipment_pilot_ledger WHERE state='committed'`)[0].n, 1);
+    assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM audit_events WHERE action='shipment.dispatch_recovered_by_reference'`)[0].n, 1);
+    // A replayed delivery dedupes; a later status advances shipment and order.
+    assert.equal(await inbox.receive(statusEvent("bs_recovered", "confirmed", "c".repeat(64))), "duplicate");
+    assert.equal(await inbox.receive(statusEvent("bs_recovered", "picked", "e".repeat(64))), "received");
+    await runShipmentNotifications(db, "n2");
+    assert.equal((await db.client`SELECT status FROM shipments WHERE order_id='ord_recover'`)[0].status, "picked");
+    assert.equal((await db.client`SELECT status FROM orders WHERE id='ord_recover'`)[0].status, "shipped");
+    assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM audit_events WHERE action='shipment.dispatch_recovered_by_reference'`)[0].n, 1, "recovery happened exactly once");
+    assert.deepEqual(reads, ["bs_other", "bs_recovered"], "a referenced order never needs another read");
+    // Another provider order under our reference is duplicate evidence, never applied.
+    const evidence = { referenceId: reference, priceIdr: 21000, waybillId: null, trackingId: null, trackingUrl: null, courierCompany: "JNE", courierType: "reg", rawStatus: "confirmed" };
+    assert.equal(await shipments.recoverUnknownBookingByReference({ ...evidence, providerOrderId: "bs_dup" }, new Date().toISOString()), "conflict");
+    assert.equal((await db.client`SELECT provider_order_id FROM shipments WHERE order_id='ord_recover'`)[0].provider_order_id, "bs_recovered");
+    assert.equal((await db.client`SELECT COUNT(*)::int AS n FROM shipment_dispatch_late_observations WHERE provider_order_id='bs_dup'`)[0].n, 1);
+    assert.equal(await shipments.recoverUnknownBookingByReference({ ...evidence, providerOrderId: "bs_recovered" }, new Date().toISOString()), "unmatched");
+  } finally { globalThis.fetch = originalFetch; restoreEnv(); await cleanup(); }
+});
+
 test("disabled and shadow modes never book; unverified payment cannot even pack", { skip: !process.env.DATABASE_URL }, async () => {
   const { db, cleanup } = await ephemeral();
   const restoreEnv = setEnv({ SHIPPING_EXECUTION_MODE: "disabled" });

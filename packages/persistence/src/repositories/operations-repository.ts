@@ -6,7 +6,7 @@ import type { OperationsPort, OperationDraft, OperationRecord, VersionedOperatio
 import { operationsCreateSchema, operationsApprovalSchema, fulfillmentCommandSchema, operationNoteSchema, refundExecutionSchema, staffGrantSchema } from "@yubie/validation";
 import type { Database } from "../client.js";
 import { PostgresInventoryOnboarding } from "./inventory-onboarding.js";
-import { markShipmentReadyForDispatchTx } from "./shipment-repository.js";
+import { markShipmentReadyForDispatchTx, requeueHeldShipmentTx } from "./shipment-repository.js";
 import { PostgresInventoryRepository } from "./inventory-repository.js";
 
 export class OperationsError extends Error {
@@ -247,11 +247,13 @@ export class PostgresOperations implements OperationsPort {
     need(reason.trim().length >= 3 && reason.length <= 300, "VALIDATION", 400, "Reason required");
     return this.command(actor, key, "fulfill", { orderId, requeue: true, reason }, async (tx, roles) => {
       this.permit(roles, "fulfillment:write");
+      // Same lock order as the dispatch claim: admission lock, then shipment row.
+      await tx`SELECT pg_advisory_xact_lock(hashtext('shipment-pilot-quota'))`;
       const rows = await tx`SELECT id,status,blocked_reason FROM shipments WHERE order_id=${orderId} FOR UPDATE`;
       need(rows[0], "NOT_FOUND", 404, "Shipment not found");
       need(rows[0].status === "held", "CONFLICT", 409, "Only a held shipment can be requeued");
-      await tx`UPDATE shipments SET status='ready', blocked_reason=NULL, version=version+1, updated_at=now() WHERE id=${rows[0].id}`;
-      await tx`UPDATE shipment_dispatch_intents SET state='pending', last_error_code=NULL, updated_at=now() WHERE shipment_id=${rows[0].id}`;
+      // A possibly-sent or unreconciled attempt must never be re-armed here.
+      need(await requeueHeldShipmentTx(tx, String(rows[0].id), new Date().toISOString()), "CONFLICT", 409, "Dispatch outcome requires reconciliation before requeue");
       await this.audit(tx, actor, "shipment.dispatch_requeued", orderId, { reason, previousReason: rows[0].blocked_reason });
       return { orderId, stage: "ready", requeued: true };
     });

@@ -109,3 +109,82 @@ checkout until ALL of: verified destination coordinates captured at checkout
 and persisted on the order; verified origin coordinates; service coverage
 confirmation; immutable quote binding to coordinates; pickup readiness; real
 sandbox validation. A regression test keeps them un purchasable until then.
+
+## 8. Dispatch exceptions (COM-03)
+
+The dispatch worker writes a durable **send marker** immediately before it
+calls Biteship. The marker decides what may ever be sent again:
+
+| Intent state | Meaning | Does the worker send again? |
+|---|---|---|
+| `pending` | Never sent, or definitively refused by the provider | Yes, on the next claim |
+| `leased`, expired, new protocol | Lease taken, worker died before the marker | Yes. It reuses the reservation it already owns |
+| `dispatched` | Marker written, provider answer still expected | No |
+| `unknown` | Marker written, answer lost, timed out or ambiguous | No. Held for reconciliation |
+| `complete` / `dead` | Booked / attempts exhausted | No |
+
+An attempt that carries a marker is never replayed; a late answer for it is
+folded exactly once. Rows that predate the marker are held as `unknown`
+(`LEGACY_LEASE_UNCERTAIN`) and are never replayed either.
+
+Deploy note: migration `0029` is additive, but it changes how leases behave.
+Stop the old dispatch, packing and requeue writers before the first new worker
+starts. Never run old and new workers against the same database.
+
+### Resolving a `booking_unknown` shipment
+
+1. Find the hold (`shipments.status = 'booking_unknown'`). Note
+   `shipments.reference_id` and the intent's `last_error_code`.
+2. Wait one worker cycle. If the provider holds an order for that reference,
+   its next status event recovers the shipment automatically: the worker reads
+   the order, matches the reference and books it once. No new create is sent.
+   Re-delivering the event from the dashboard is safe; duplicates are ignored.
+3. If the provider dashboard shows **no** order for the reference, nothing can
+   recover it automatically. Confirm there, then release the hold through the
+   reviewed operator SQL channel. Never resolve it by re-posting the order:
+
+~~~sql
+BEGIN;
+SELECT pg_advisory_xact_lock(hashtext('shipment-pilot-quota'));
+UPDATE shipment_dispatch_intents i
+   SET state='pending', attempts=0, lease_expires_at=NULL,
+       last_error_code='OPS_CONFIRMED_NOT_BOOKED', updated_at=now()
+  FROM shipments s
+ WHERE i.shipment_id=s.id AND s.id=:shipment_id
+   AND i.generation=s.dispatch_generation AND i.reference_id=s.reference_id
+   AND i.state='unknown';
+INSERT INTO audit_events (id, actor, action, resource_type, resource_id, occurred_at)
+  VALUES ('aud_' || md5(random()::text), :operator_id, 'shipment.dispatch_resolved_not_booked',
+          'shipment', :shipment_id, now());
+UPDATE shipments
+   SET status='held', blocked_reason='OPS_CONFIRMED_NOT_BOOKED', version=version+1, updated_at=now()
+ WHERE id=:shipment_id AND status='booking_unknown' AND provider_order_id IS NULL;
+COMMIT;
+~~~
+
+   Then use the normal staff requeue command, which is role-checked and
+   audited. **This procedure is rehearsed by one automated test against a
+   disposable database and has never been used for real.** It needs reviewer
+   approval before first use, and there is no in-app command for it.
+
+### Resolving an unmatched late booking
+
+`shipment_dispatch_late_observations` holds a provider order that appeared
+under our reference after the shipment stopped accounting for it, most likely a
+duplicate booking. It reserves worst-case pilot budget (its price, or the whole
+remaining budget when the price is unknown) and blocks a new dispatch for that
+one shipment only. It does not stop other shipments.
+
+1. Find the order in the provider dashboard by provider order id.
+2. Cancel it there if it must not ship, and record what was actually charged.
+3. Only once the provider side is settled, mark it resolved through the
+   reviewed operator SQL channel:
+
+~~~sql
+UPDATE shipment_dispatch_late_observations
+   SET resolved_at=now()
+ WHERE provider_order_id=:provider_order_id AND resolved_at IS NULL;
+~~~
+
+Resolving an observation releases the budget it was holding, so never resolve
+it just to make quota available.

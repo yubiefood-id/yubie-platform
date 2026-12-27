@@ -63,3 +63,34 @@ Verdict values: `PENDING`, `IMPLEMENTED`, `TESTED_MOCK`, `TESTED_PG`,
 | Deploy + authorization.json | DONE | authorization owner-approved; BACKEND_DEPLOYED_DISABLED; 63 audited commands |
 | Production DEPLOYED | DEPLOYED_LIVE | main 4e799d9 live: api sha256:29faf029…, worker sha256:067a90a0…, schema 0028, admission re-enabled, ipaymu intact — see docs/production/2026-11-02/DEPLOYMENT_RECEIPT.md |
 | Shipping execution mode | disabled (inert) | rates → unavailable/provider_unconfigured; webhook accepts+ignores; activation per onboarding manual |
+
+## COM-03 dispatch safety — 24 December 2026 (local branch; not merged, not reviewed, not CI-verified)
+
+Base: main `67a00d7f6ad06a1ee94a91c74167e657308bcaf9`. Branch
+`fix/com-03-biteship-lifecycle`. Every row marked TESTED_PG ran on a disposable
+PostgreSQL 17 with a fake provider transport. **Nothing in this section is a
+provider, sandbox, deployment or acceptance result.** The same test files were
+also run against an unmodified export of main: worker hardening 10 pass /
+21 fail, worker dispatch 3 pass / 1 fail, shipping schema 5 pass / 2 fail,
+domain transitions 3 pass / 1 fail. Every pre-existing test passes there too,
+and the Biteship adapter contract suite is 12/12 on both sides (it was not
+changed).
+
+| Item | Verdict | Evidence |
+|---|---|---|
+| Pilot usage undercount across the booking transition (the #108 correction is absent on main) | IMPLEMENTED + TESTED_PG | one-statement usage snapshot; admission, acceptance and repricing share one advisory lock. Reproduced on main: one booking too many admitted |
+| Admission cost is the provider's, never the customer's charge | IMPLEMENTED + TESTED_PG | consumed quote's provider amount; unknown historical cost reserves the whole budget. Reproduced on main: two Rp0-charge shipments admitted into a smaller budget |
+| Durable send marker and versioned leases | IMPLEMENTED + TESTED_PG | a marked attempt is never replayed; stale attempts cannot mark, block, refuse or overwrite; unsent loops end in a recoverable failure |
+| Late booking reconciles exactly once | IMPLEMENTED + TESTED_PG | folds by current attempt, or by unique reference for pre-marker rows; unmatched evidence reserves worst-case budget for its own shipment only |
+| Unknown outcome recovered from a provider event by reference | IMPLEMENTED + TESTED_PG | `apps/worker/tests/shipping-dispatch.test.mjs`; one authoritative read, no second create. Reproduced on main: never recovered |
+| Send marker re-validates holds, refunds and recalls in the same transaction | IMPLEMENTED + TESTED_PG | a recall landing after the pre-check never reaches the provider. Reproduced on main: provider POST sent |
+| Migration 0029 lease protocol | IMPLEMENTED + TESTED_PG | fresh and upgrade rehearsal in `packages/persistence/tests/shipping-schema.test.mjs`. **Number provisional:** main ends at 0028 and the unmerged #105 stack uses 0029–0030 |
+| Operator release of an unknown outcome with no provider order | IMPLEMENTED + TESTED_PG | rehearsed once by a test, never used for real; no in-app command yet |
+| Public provider contract re-verified | DONE (documentation only) | `BITESHIP_API_NOTES.md`, 2026-12-24. Three open discrepancies recorded, none changed |
+| Release policy for a 29th migration | BLOCKED_OPERATOR | production runs schema 0028; `scripts/production/release_policy.py` accepts only listed deployed baselines, so a reviewed boundary is needed before any release carrying 0029 |
+| Release policy boundary for a 29th migration (26 December 2026) | IMPLEMENTED + TESTED_UNIT | On this branch, unmerged and not yet independently reviewed: `validate_migration_baseline` in `scripts/production/release_policy.py` accepts `expected[:28]`, the deployed 0028 state recorded in the 2026-11-02 deployment receipt, beside `[:22]`, `[:25]`, `[:26]` and the exact match; `[:24]` and `[:27]` stay blocked. Command: `python3 scripts/tests/release_policy_test.py` (14 tests, OK). It resolves the row above only once merged; CI evidence is the pull request's own checks, and accepting a baseline never approves a release |
+| Independent review (A18) | PENDING | not performed at the time of writing |
+| CI on this branch | NOT RUN | local verification only |
+| Sandbox A, delivered (A04) | BLOCKED_EXTERNAL | needs the sandbox key through the `biteship-sandbox` workflow environment and the owner's dashboard simulation |
+| Sandbox B, cancelled (A05) | BLOCKED_EXTERNAL | historical cancellation only; needs a new reference and a confirmed terminal lookup |
+| Production pilot (A06) | BLOCKED_OPERATOR | separate authorization |

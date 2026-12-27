@@ -26,7 +26,12 @@ export type ShipmentStatus =
 /** Legal shipment transitions; anything else is a bug or replay. */
 const SHIPMENT_TRANSITIONS: Record<ShipmentStatus, ShipmentStatus[]> = {
   not_ready: ["ready", "cancelled", "held"],
-  ready: ["booking_pending", "cancelled", "held"],
+  // A dispatch attempt that may have reached the provider can be discovered
+  // before any booking exists, including a legacy attempt on a shipment that
+  // was re-armed. booking_unknown is the only such state from which the
+  // outcome can still be reconciled into a booking, so it is reachable from
+  // every pre-booking state.
+  ready: ["booking_pending", "booking_unknown", "cancelled", "held"],
   booking_pending: ["booked", "booking_unknown", "failed"],
   booking_unknown: ["booked", "failed", "cancelled"],
   booked: ["pickup_pending", "picked", "cancelled", "failed", "held"],
@@ -37,7 +42,7 @@ const SHIPMENT_TRANSITIONS: Record<ShipmentStatus, ShipmentStatus[]> = {
   cancelled: [],
   failed: ["ready"], // operator-approved retry with a new dispatch generation
   returned: [],
-  held: ["ready", "cancelled", "failed"],
+  held: ["ready", "booking_unknown", "cancelled", "failed"],
 };
 
 export function canTransitionShipment(from: ShipmentStatus, to: ShipmentStatus): boolean {
