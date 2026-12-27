@@ -26,23 +26,50 @@ export function verifyCI({run, jobs}, sha, workflowId) {
 }
 
 export function selectRunId(page) {
+  // Discovery does not filter by status: a failed, cancelled or pending run for
+  // the same SHA is ambiguity, not something a successful run may hide. The
+  // sole run found is accepted only if it is completed and successful.
   if (!Array.isArray(page.workflow_runs) || page.total_count !== 1 ||
       page.workflow_runs.length !== 1 || !Number.isSafeInteger(page.workflow_runs[0]?.id) ||
-      page.workflow_runs[0].id < 1) throw Error('Missing or ambiguous successful main CI run');
+      page.workflow_runs[0].id < 1) throw Error('Missing or ambiguous main CI run');
   return String(page.workflow_runs[0].id);
 }
 
+const usage = 'Usage: node scripts/verify-ci-evidence.mjs <full-main-sha> [run-id] [--wait=<seconds>]\n' +
+  'Without a run ID, discovery requires exactly one ci.yml main-push run for the SHA.\n' +
+  'An explicit run ID skips discovery and that uniqueness check; the supplied run is still\n' +
+  'verified against the same repository, workflow, SHA, attempt, job and current-main checks.\n' +
+  '--wait polls a run that is not completed yet, for at most that many seconds.';
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [sha, requestedId] = process.argv.slice(2);
-  if (!/^[0-9a-f]{40}$/.test(sha) || (requestedId !== undefined && !/^[1-9][0-9]*$/.test(requestedId)))
-    throw Error('Expected full main SHA and optional numeric Actions run ID');
+  const args = process.argv.slice(2);
+  const wait = args.find(arg => arg.startsWith('--wait'));
+  const [sha, requestedId] = args.filter(arg => arg !== wait);
+  const waitSeconds = wait === undefined ? 0 : Number(wait.slice('--wait='.length));
+  if (!/^[0-9a-f]{40}$/.test(sha) || (requestedId !== undefined && !/^[1-9][0-9]*$/.test(requestedId)) ||
+      (wait !== undefined && !/^--wait=[1-9][0-9]{0,5}$/.test(wait)))
+    throw Error(usage);
   const api = path => JSON.parse(execFileSync('gh', ['api','--hostname','github.com','repos/'+repository+'/'+path],
     {encoding:'utf8',maxBuffer: 8 * 1024 * 1024}));
+  const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
   const workflow = api('actions/workflows/ci.yml');
   const id = requestedId ?? selectRunId(api('actions/workflows/ci.yml/runs?head_sha='+sha+
-    '&branch=main&event=push&status=success&per_page=100'));
-  const run = api('actions/runs/'+id);
+    '&branch=main&event=push&per_page=100'));
+  let run = api('actions/runs/'+id);
   if (String(run.id) !== id) throw Error('Run identity changed');
+  // CI dispatches the release candidate from its last job, so that run is still
+  // in progress for a few seconds. Wait for it only when asked, and never past
+  // the deadline. The deadline is monotonic, so a wall-clock step cannot
+  // lengthen it, and a run that is not completed is never accepted.
+  const now = () => performance.now();
+  const deadline = now() + waitSeconds * 1000;
+  while (run.status !== 'completed' && now() < deadline) {
+    sleep(Math.max(0, Math.min(5000, deadline - now())));
+    run = api('actions/runs/'+id);
+    if (String(run.id) !== id) throw Error('Run identity changed');
+  }
+  if (run.status !== 'completed' && waitSeconds)
+    throw Error('CI run did not complete within '+waitSeconds+' seconds (status '+run.status+')');
   if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) throw Error('Invalid run attempt');
   const page = api('actions/runs/'+id+'/attempts/'+run.run_attempt+'/jobs?per_page=100');
   if (page.total_count !== page.jobs.length) throw Error('Incomplete jobs page');
