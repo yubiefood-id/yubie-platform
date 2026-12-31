@@ -59,5 +59,17 @@ test('PostgresShippingQuoteRepository stores, reuses and consumes quotes exactly
     const row = (await db.client`SELECT status, order_id, consumed_at FROM shipping_quotes WHERE id='sq_1'`)[0];
     assert.equal(row.status, 'consumed');
     assert.equal(row.order_id, 'ord_q');
+    // order_id REFERENCES orders(id) and the constraint is not deferrable: the
+    // order row must exist first (ord_q above was inserted before any consume).
+    // Without one, the claim is refused by the foreign key and consumes nothing;
+    // checkout-invariants covers the use case writing its draft row first.
+    await repo.insert(record('sq_3', 20000));
+    await assert.rejects(repo.consume('sq_3', 'ord_missing', LATER), (error) => {
+      for (let current = error; current && typeof current === 'object'; current = current.cause) {
+        if (current.code === '23503' && current.constraint_name === 'shipping_quotes_order_id_fkey') return true;
+      }
+      return false;
+    });
+    assert.deepEqual({ ...(await db.client`SELECT status, order_id FROM shipping_quotes WHERE id='sq_3'`)[0] }, { status: 'quoted', order_id: null }, 'a refused claim consumes nothing');
   } finally { await cleanup(); }
 });

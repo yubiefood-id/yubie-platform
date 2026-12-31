@@ -423,6 +423,15 @@ export async function createFirstPartyCheckout(
         return outcomeResult(open);
       }
       if(await repos.inventory.checkoutFrozen?.() || await repos.payments.hasFinancialException())throw new CheckoutSafetyHoldError();
+      // A consumed quote references its order (shipping_quotes.order_id →
+      // orders(id), migration 0027; the constraint is not deferrable), so the
+      // draft row has to exist before a quote is claimed. It is written here
+      // and overwritten below with the final totals, shipping and lines — all
+      // inside THIS transaction, so no other transaction can see the
+      // provisional row, and a refused quote rolls it back with the claim.
+      const claimsStoredQuote = !!repos.shippingQuotes
+        && (input.requireApprovedShipping ? !!input.delivery || !!input.shippingQuoteId : !!input.shippingQuoteId);
+      if (claimsStoredQuote) await repos.orders.save(draftOrder);
       if (input.requireApprovedShipping) {
         const approved = await repos.shipping?.authorize(input.delivery?.city ?? "", deps.clock.now());
         if (approved) {

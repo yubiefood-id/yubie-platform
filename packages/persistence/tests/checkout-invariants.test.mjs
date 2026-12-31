@@ -10,8 +10,10 @@ import {
   applyIpaymuCallback,
   checkoutPrincipalKey,
   createFirstPartyCheckout,
+  shippingCartHash,
+  shippingDestinationHash,
 } from "@yubie/application";
-import { PostgresTransactionManager, closeDatabase, createDatabase } from "../dist/index.js";
+import { PostgresShippingQuoteRepository, PostgresTransactionManager, closeDatabase, createDatabase } from "../dist/index.js";
 
 const migrationsDir = join(dirname(fileURLToPath(import.meta.url)), "../migrations");
 const databaseUrl = process.env.DATABASE_URL;
@@ -61,6 +63,9 @@ function makeProvider() {
       this.created.push(input);
       if (this.mode === "timeout") {
         return { ok: false, error: { code: "timeout", message: "timed out", retryable: true, requestId: "p" } };
+      }
+      if (this.mode === "reject") {
+        return { ok: false, error: { code: "validation", message: "refused", retryable: false, requestId: "p" } };
       }
       return {
         ok: true,
@@ -292,6 +297,187 @@ test("Postgres invariants A, B, C, and E", { skip: !databaseUrl }, async () => {
     assert.equal(exceptionOutbox[0].n, 1);
     assert.equal(exceptionAudit[0].n, 1, "failed transaction audit rolled back too");
     assert.equal((await database.client`SELECT quantity_on_hand FROM inventory_lots WHERE id = 'lot_inv'`)[0].quantity_on_hand, beforeLateStock);
+  } finally {
+    await closeDatabase(database);
+    await dropIsolatedDatabase(dbName);
+  }
+});
+
+/**
+ * COM-01 (migration 0027): shipping_quotes.order_id REFERENCES orders(id) and
+ * the constraint is not deferrable, so a quote can be consumed only once its
+ * order row exists. Checkout claims the quote inside TX1. Every case below
+ * drives the real use case against PostgreSQL with a stored server quote and
+ * NO pre-existing order row, then reads the persisted end state.
+ */
+test("Postgres checkout claims the stored shipping quote only once the order row exists", { skip: !databaseUrl }, async (t) => {
+  const { testUrl, dbName } = await createIsolatedDatabase();
+  await applyMigrations(testUrl);
+  const database = createDatabase(testUrl);
+  const tx = new PostgresTransactionManager(database);
+  const provider = makeProvider();
+  const clock = new FixedClock(NOW);
+  const ids = new SequentialIdGenerator();
+  const deps = { tx, provider, clock, ids };
+  const quotes = new PostgresShippingQuoteRepository(database);
+  const DELIVERY = { phone: "+6281234567890", address: "Jl. Contoh No. 1", city: "Bandung", postalCode: "40111" };
+  const QUOTE_CART = {
+    lines: CART.lines,
+    customerEmail: "quote-fk@example.com",
+    successReturnUrl: CART.successReturnUrl,
+    cancelReturnUrl: CART.cancelReturnUrl,
+    provider: "ipaymu",
+  };
+  const cartHash = shippingCartHash(QUOTE_CART.lines);
+  const destinationHash = shippingDestinationHash(DELIVERY);
+  const quoteRow = async (id) => ({ ...(await database.client`SELECT status, order_id, consumed_at IS NOT NULL AS consumed FROM shipping_quotes WHERE id = ${id}`)[0] });
+  /** What a refused quote must leave untouched: orders, and this principal's intents. */
+  const snapshot = async (principal) => ({
+    orders: (await database.client`SELECT count(*)::int AS n FROM orders`)[0].n,
+    payments: (await database.client`SELECT count(*)::int AS n FROM order_payments WHERE principal_key = ${principal}`)[0].n,
+  });
+  const checkout = async (shipping, principal, idempotencyKey, transactionManager = tx) => {
+    try {
+      return await createFirstPartyCheckout(
+        { ...QUOTE_CART, delivery: DELIVERY, idempotencyPrincipal: principal, idempotencyKey, ...shipping }, { ...deps, tx: transactionManager },
+      );
+    } catch (error) {
+      // drizzle wraps the driver error: name the PostgreSQL code and constraint.
+      for (let current = error; current && typeof current === "object"; current = current.cause) {
+        if (typeof current.code === "string") {
+          throw new Error(`checkout threw ${current.code}${current.constraint_name ? ` (${current.constraint_name})` : ""}: ${current.message}`, { cause: error });
+        }
+      }
+      throw error;
+    }
+  };
+  /** A refused quote persists nothing: no order row, no intent, no claim; the quote is untouched. */
+  const assertRefused = async (result, before, principal, idempotencyKey, label) => {
+    assert.equal(result.ok, false, label);
+    assert.equal(result.error.code, "shipping_quote_stale", label);
+    assert.deepEqual(await snapshot(principal), before, `${label}: no order row and no payment intent are left behind`);
+    assert.equal((await database.client`SELECT count(*)::int AS n FROM idempotency_keys WHERE idempotency_key = ${idempotencyKey}`)[0].n, 0, `${label}: the claim rolls back with the draft`);
+  };
+  try {
+    await database.client`INSERT INTO shipping_origins (id,label,contact_name,contact_phone,address,is_active,version,created_at,updated_at)
+      VALUES ('origin_com01','Gudang','Owner','0812','Jl. Gudang 1',true,1,now(),now())`;
+    await database.client`INSERT INTO shipping_policy_approvals (id,policy,cities,approval_ref,approved_by,starts_at,ends_at,scope,service_coverage,cost_owner)
+      VALUES ('spa_com01','free_promotional','["Bandung"]'::jsonb,'synthetic-shipping-approval','fixture','2026-10-01T00:00:00.000Z','2026-11-01T00:00:00.000Z','whole_city','synthetic-coverage','fixture-owner')`;
+    /** A real stored server quote bound to one principal and to this cart/destination. */
+    const storeQuote = (id, principalKey, overrides = {}) => quotes.insert({
+      id, principalKey, cartHash, destinationHash, originId: "origin_com01", parcelsDigest: "p".repeat(64),
+      courierCompany: "JNE", courierServiceCode: "jne_reg", courierServiceName: "Reguler", serviceType: "standard", deliveryType: "scheduled",
+      offeredAmountIdr: 22000, providerAmountIdr: 22000, subsidyAmountIdr: 0, taxAmountIdr: 0, taxPolicyVersion: "non-pkp-v1",
+      currency: "IDR", status: "quoted", validUntil: "2026-10-20T00:10:00.000Z", createdAt: NOW, consumedAt: null, orderId: null, ...overrides,
+    });
+    /** Order, payment intent and quote for one checkout ref, as PostgreSQL stores them. */
+    const storedState = async (checkoutRef) => (await database.client`
+      SELECT o.id, o.status, o.shipping_amount, o.grand_total_amount, o.shipping_jsonb,
+             p.amount AS payment_amount, p.status AS payment_status, p.provider_session_id,
+             q.status AS quote_status, q.order_id AS quote_order_id
+      FROM orders o
+      JOIN order_payments p ON p.order_id = o.id
+      JOIN shipping_quotes q ON q.order_id = o.id
+      WHERE o.checkout_ref = ${checkoutRef}`)[0];
+
+    await t.test("courier: the selected stored quote prices the order and is consumed by it", async () => {
+      const principal = guest(11);
+      await storeQuote("sq_courier", principal);
+      let seenFromOutsideTransaction = null;
+      const observedTx = {
+        run(operation, work) {
+          return tx.run(operation, async (repos) => {
+            if (operation === "checkout.draft" && repos.shippingQuotes) {
+              const consume = repos.shippingQuotes.consume.bind(repos.shippingQuotes);
+              repos.shippingQuotes.consume = async (quoteId, orderId, now) => {
+                // Read through a second pooled connection, outside the transaction.
+                const [row] = await database.client`SELECT count(*)::int AS n FROM orders WHERE id = ${orderId}`;
+                seenFromOutsideTransaction = row.n;
+                return consume(quoteId, orderId, now);
+              };
+            }
+            return work(repos);
+          });
+        },
+      };
+      const result = await checkout({ shippingQuoteId: "sq_courier" }, principal, "fk-courier", observedTx);
+      assert.equal(result.ok, true);
+      assert.equal(result.value.shippingAmount, 22000);
+      assert.equal(result.value.totalAmount, 57000);
+      assert.equal(seenFromOutsideTransaction, 0, "the draft row written for the claim is invisible until COMMIT");
+      const state = await storedState(result.value.checkoutRef);
+      assert.ok(state, "the order, its payment intent and the consumed quote are bound to one another");
+      assert.equal(state.status, "pending_payment");
+      assert.equal(state.shipping_amount, 22000);
+      assert.equal(state.grand_total_amount, 57000);
+      assert.equal(state.shipping_jsonb.policy, "courier");
+      assert.equal(state.shipping_jsonb.quoteId, "sq_courier");
+      assert.equal(state.payment_amount, 57000);
+      assert.equal(state.payment_status, "pending");
+      assert.equal(state.provider_session_id, `sess-${result.value.checkoutRef}`);
+      assert.equal(state.quote_status, "consumed");
+      assert.equal(state.quote_order_id, state.id);
+      const audit = await database.client`SELECT count(*)::int AS n FROM audit_events WHERE action = 'order.draft_created' AND resource_id = ${state.id}`;
+      const outbox = await database.client`SELECT count(*)::int AS n FROM outbox_events WHERE event_type = 'order.draft_created' AND aggregate_id = ${state.id}`;
+      assert.equal(audit[0].n, 1, "one audit row");
+      assert.equal(outbox[0].n, 1, "one outbox row");
+    });
+
+    await t.test("subsidized free quote: consumed by the free-shipping order that carries it", async () => {
+      const principal = guest(12);
+      await storeQuote("sq_subsidized", principal, { offeredAmountIdr: 0, providerAmountIdr: 9000, subsidyAmountIdr: 9000, taxPolicyVersion: "free-subsidy-v1" });
+      const result = await checkout({ requireApprovedShipping: true }, principal, "fk-subsidized");
+      assert.equal(result.ok, true);
+      assert.equal(result.value.shippingAmount, 0);
+      assert.equal(result.value.totalAmount, 35000);
+      const state = await storedState(result.value.checkoutRef);
+      assert.ok(state, "the order, its payment intent and the consumed quote are bound to one another");
+      assert.equal(state.status, "pending_payment");
+      assert.equal(state.shipping_amount, 0);
+      assert.equal(state.grand_total_amount, 35000);
+      assert.equal(state.shipping_jsonb.policy, "free_promotional");
+      assert.equal(state.shipping_jsonb.quoteId, "sq_subsidized");
+      assert.equal(state.shipping_jsonb.subsidyAmountIdr, 9000);
+      assert.equal(state.payment_amount, 35000);
+      assert.equal(state.quote_status, "consumed");
+      assert.equal(state.quote_order_id, state.id);
+    });
+
+    await t.test("expired quote: refused with a re-quote prompt, nothing persisted", async () => {
+      const principal = guest(13);
+      await storeQuote("sq_expired", principal, { validUntil: "2026-10-19T23:59:59.000Z" });
+      const before = await snapshot(principal);
+      const result = await checkout({ shippingQuoteId: "sq_expired" }, principal, "fk-expired");
+      await assertRefused(result, before, principal, "fk-expired", "expired");
+      assert.deepEqual(await quoteRow("sq_expired"), { status: "quoted", order_id: null, consumed: false }, "expired: the quote is not consumed");
+    });
+
+    await t.test("already consumed: a quote spent by an earlier attempt is not reused", async () => {
+      const principal = guest(14);
+      await storeQuote("sq_spent", principal);
+      provider.mode = "reject";
+      const spent = await checkout({ shippingQuoteId: "sq_spent" }, principal, "fk-spent-1");
+      provider.mode = "ok";
+      assert.equal(spent.ok, false, "the provider refused the first attempt; nobody was charged");
+      const first = (await database.client`SELECT q.order_id, o.status AS order_status FROM shipping_quotes q JOIN orders o ON o.id = q.order_id WHERE q.id = 'sq_spent'`)[0];
+      assert.equal(first.order_status, "cancelled");
+      const before = await snapshot(principal);
+      const retry = await checkout({ shippingQuoteId: "sq_spent" }, principal, "fk-spent-2");
+      await assertRefused(retry, before, principal, "fk-spent-2", "already consumed");
+      assert.deepEqual(await quoteRow("sq_spent"), { status: "consumed", order_id: first.order_id, consumed: true }, "already consumed: still bound to the first attempt");
+    });
+
+    await t.test("foreign quote: one bound to another principal or cart is refused", async () => {
+      const principal = guest(16);
+      await storeQuote("sq_foreign", guest(15));
+      await storeQuote("sq_other_cart", principal, { cartHash: shippingCartHash([{ productId: "flour", sizeId: "250g", quantity: 2 }]) });
+      const before = await snapshot(principal);
+      for (const [quoteId, label] of [["sq_foreign", "another principal"], ["sq_other_cart", "another cart"]]) {
+        const result = await checkout({ shippingQuoteId: quoteId }, principal, `fk-${quoteId}`);
+        await assertRefused(result, before, principal, `fk-${quoteId}`, label);
+        assert.deepEqual(await quoteRow(quoteId), { status: "quoted", order_id: null, consumed: false }, `${label}: the quote is not consumed`);
+      }
+    });
   } finally {
     await closeDatabase(database);
     await dropIsolatedDatabase(dbName);
